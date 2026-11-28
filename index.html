@@ -753,7 +753,7 @@ function pyRound(x, ndigits) {
 
 // Версия программы — печатается в начале каждого прогона, чтобы по журналу было видно,
 // какая версия файла реально работала (если вкладка не обновлена или файл откатился).
-const APP_VERSION = '29.11.2026-1 (фасовки Gran Duca)';
+const APP_VERSION = '29.11.2026-2 (проверка единиц отгрузки)';
 
 let PRODUCTS_CACHE = {};
 let ARTICLE_CACHE = {}; // товары по артикулу (для маркетплейс-заказов вроде ОЗОН, где ищем не по названию)
@@ -779,7 +779,7 @@ function indexProducts(products) {
     const salePrices = item.salePrices || [];
     const price = salePrices.length ? salePrices[0].value : 0;
     const buyPrice = (item.buyPrice && item.buyPrice.value) || 0;
-    PRODUCTS_CACHE[fullName] = { meta: item.meta, price, buy_price: buyPrice, sale_price: salePrices[salePriceIndex(salePrices)]?.value };
+    PRODUCTS_CACHE[fullName] = { meta: item.meta, unit: productPriceUnit(item), price, buy_price: buyPrice, sale_price: salePrices[salePriceIndex(salePrices)]?.value };
     const article = (item.article || '').trim();
     if (article) {
       // Иногда в одно поле "Артикул" в МоемСкладе вписывают СРАЗУ НЕСКОЛЬКО кодов через
@@ -989,6 +989,13 @@ function namesMatchExactly(reportText, catalogName) {
     .replace(/\s+/g, ' ')
     .trim();
   return norm(reportText) === norm(catalogName);
+}
+
+function shipmentUnitError(name, unit, expected, qty) {
+  const counted = ['шт', 'упак', 'компл', 'набор'].includes(unit);
+  const compatible = expected === 'кг' ? unit === 'кг' : expected === 'шт' && counted;
+  if (compatible && Number.isFinite(qty) && qty > 0 && (!counted || Number.isInteger(qty))) return '';
+  return `«${name}»: в отчёте ${qty} ${expected}, единица карточки МойСклада — ${unit || 'не определена'}`;
 }
 
 function granDucaPortion(name) {
@@ -2243,7 +2250,8 @@ async function processMarketplaceOrder(header, block, lines, reportDate, stats) 
         if (sizeRe.test(productData.name)) {
           const wanted = productData.name.replace(sizeRe, `${grams}гр`);
           const found = findProductMeta(wanted, null);
-          if (found && namesMatchExactly(wanted, found.name)) replacement = { product: found, qty: parseInt(sub[1], 10) };
+          if (found && namesMatchExactly(wanted, found.name) &&
+              !shipmentUnitError(found.name, PRODUCTS_CACHE[found.name]?.unit, 'шт', Number(sub[1]))) replacement = { product: found, qty: Number(sub[1]) };
         }
       }
       if (!replacement) {
@@ -2257,8 +2265,11 @@ async function processMarketplaceOrder(header, block, lines, reportDate, stats) 
       continue;
     }
     const requiresWeight = productData.unit === 'кг';
-    if (!isPendingStatus && noWeightField && productData.unitUnresolved) {
-      blockers.push(`у '${article}' не удалось определить единицу измерения и вес не передан`);
+    const pendingWeight = isPendingStatus && requiresWeight && (weightMissing || noWeightField);
+    const expectedUnit = pendingWeight || !noWeightField ? 'кг' : 'шт';
+    const unitError = shipmentUnitError(productData.name, productData.unit, expectedUnit, qty);
+    if (unitError && !(requiresWeight && noWeightField && !isPendingStatus)) {
+      blockers.push(unitError);
       continue;
     }
     if (weightMissing || (requiresWeight && noWeightField)) {
@@ -2490,6 +2501,7 @@ async function processReport(reportTextRaw) {
 
     let itemsSell = [];
     const missingSaleItems = [];
+    const reportUnits = new Map();
     let itemsLoss = [];
     let lastItem = null;
 
@@ -2583,7 +2595,8 @@ async function processReport(reportTextRaw) {
         content = thresholdGiftMatch[1].trim();
       }
 
-      const bracketMatch = content.match(/\(([ \d.+]+)\)/);
+      const bracketMatch = content.match(/\(([ \d.,+]+)\)/);
+      const bracketWeights = bracketMatch?.[1].match(/\d+[.,]\d+/g);
       let weight;
       // Ещё один формат: "N шт => (X * Y₽/100гр) = Z ₽" — например
       // "1 шт => (1.24 * 390₽/100гр) = 4836 ₽". Тут "N шт" — просто пометка "штучный товар
@@ -2631,9 +2644,8 @@ async function processReport(reportTextRaw) {
       const dashShtMatch = content.match(/[-–—]\s*(\d+(?:[.,]\d+)?)\s*шт(?![а-яёА-ЯЁa-zA-Z])/i);
       if (weightRateMatch) {
         weight = parseFloat(weightRateMatch[1].replace(',', '.'));
-      } else if (bracketMatch && /\d+\.\d+/.test(bracketMatch[1])) {
-        const weights = bracketMatch[1].match(/\d+\.\d+/g) || [];
-        weight = weights.length ? pyRound(weights.reduce((s, w) => s + parseFloat(w), 0), 3) : 1.0;
+      } else if (bracketWeights) {
+        weight = pyRound(bracketWeights.reduce((sum, w) => sum + Number(w.replace(',', '.')), 0), 3);
       } else if (bracketIntWeightMatch) {
         weight = parseFloat(bracketIntWeightMatch[1]);
       } else if (mSht) {
@@ -2670,13 +2682,17 @@ async function processReport(reportTextRaw) {
       // выше ("(3) * 5500₽/кг"): без этой альтернативы разделитель находился только у
       // "5500₽" ПОСЛЕ знака умножения, и в название товара (pRaw) ошибочно попадал хвост
       // "(3) *" — findProductMeta искал несуществующий товар с таким хвостом в названии.
-      const splitRegex = /\s[-–—]\s*\d|\(\s*\d+\.\d+|\(\s*\d+\s*\)\s*[*×]|\s\d+\s*[*×]\s*\d+(?:₽|руб)?|\s\d+\s*(?:₽|руб)/;
+      const splitRegex = /\s[-–—]\s*\d|\(\s*\d+[.,]\d+|\(\s*\d+\s*\)\s*[*×]|\s\d+\s*[*×]\s*\d+(?:₽|руб)?|\s\d+\s*(?:₽|руб)/;
       let pRaw = content.split(splitRegex)[0].trim();
 
+      const massRate = /\/\s*(?:100\s*г|кг)/i.test(content);
+      const measured = weightRateMatch || bracketWeights || bracketIntWeightMatch;
+      const reportUnit = measured ? 'кг' : massRate ? 'вес не разобран' : 'шт';
       const pRawLetters = pRaw.replace(/[^а-яА-Яa-zA-Z]/g, '');
       if (!pRawLetters && (content.includes('*') || content.includes('×')) && lastItem !== null) {
         const oldQty = lastItem.quantity;
         lastItem.quantity = weight;
+        reportUnits.set(lastItem, reportUnit);
         let priceNote = '';
         const contPrice = extractTextPrice(content);
         if (contPrice !== null && !lastItem._fullyDiscounted) {
@@ -2780,6 +2796,7 @@ async function processReport(reportTextRaw) {
             ? { quantity: weight, assortment: { meta: compData.meta }, price: compData.buy_price, _name: compData.name }
             : { quantity: weight, assortment: { meta: compData.meta }, price: shareKop, _name: compData.name, _catalog_price: compData.price, _buy_price: compData.buy_price, _alreadyDiscounted: alreadyDiscounted };
           bundleItems.push({ item: target, shareKop, isGift, compExact });
+          reportUnits.set(target, reportUnit);
         });
         if (!bundleOk) {
           if (!isGift) missingSaleItems.push(pRaw);
@@ -2816,6 +2833,7 @@ async function processReport(reportTextRaw) {
         const newItem = { quantity: weight, assortment: { meta: productData.meta }, price: productData.buy_price, _name: productData.name };
         itemsLoss.push(newItem);
         lastItem = newItem;
+        reportUnits.set(newItem, reportUnit);
       } else {
         let sellPrice = productData.price;
         let catalogPriceCandidate = null;
@@ -2837,6 +2855,7 @@ async function processReport(reportTextRaw) {
         const newItem = { quantity: weight, assortment: { meta: productData.meta }, price: sellPrice, _name: productData.name, _catalog_price: productData.price, _buy_price: productData.buy_price, _alreadyDiscounted: alreadyDiscounted, _catalogPriceCandidate: catalogPriceCandidate };
         itemsSell.push(newItem);
         lastLineSellItems.push(newItem);
+        reportUnits.set(newItem, reportUnit);
         lastItem = newItem;
       }
     }
@@ -2859,8 +2878,21 @@ async function processReport(reportTextRaw) {
           const alreadyDiscounted = /\[\s*sale\s*\]/i.test(line);
           log(`  [SMART FALLBACK] Скрытый товар спасен: '${line}' -> '${productData.name}' (Цена: ${(fallbackPrice / 100).toFixed(2)} ₽)${alreadyDiscounted ? ' [SALE — не участвует в автоскидке]' : ''}`);
           itemsSell.push({ quantity: 1.0, assortment: { meta: productData.meta }, price: fallbackPrice, _name: productData.name, _catalog_price: productData.price, _alreadyDiscounted: alreadyDiscounted });
+          if (/\/\s*(?:100\s*г|кг)|\(\s*\d+[.,]\d+|\(\s*\d+\s*\)\s*[*×]/i.test(line)) {
+            reportUnits.set(itemsSell[itemsSell.length - 1], 'вес не разобран');
+          }
         }
       }
+    }
+
+    const unitErrors = [...itemsSell, ...itemsLoss].map(item =>
+      shipmentUnitError(item._name, PRODUCTS_CACHE[item._name]?.unit, reportUnits.get(item) || 'шт', item.quantity)
+    ).filter(Boolean);
+    if (unitErrors.length) {
+      const reason = 'Проверьте единицы измерения: ' + unitErrors.join('; ');
+      log(`  [ПРОПУСК] Заказ [${header}]. ${reason}. Отгрузка, платёж и списание не созданы.`);
+      stats.skippedEmptyOrders.push({ header, reason });
+      continue;
     }
 
     // --- АВТОСКИДКА ---
