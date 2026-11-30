@@ -753,7 +753,7 @@ function pyRound(x, ndigits) {
 
 // Версия программы — печатается в начале каждого прогона, чтобы по журналу было видно,
 // какая версия файла реально работала (если вкладка не обновлена или файл откатился).
-const APP_VERSION = '29.11.2026-2 (проверка единиц отгрузки)';
+const APP_VERSION = '30.11.2026-1 (сопоставление карточек и единиц для цен)';
 
 let PRODUCTS_CACHE = {};
 let ARTICLE_CACHE = {}; // товары по артикулу (для маркетплейс-заказов вроде ОЗОН, где ищем не по названию)
@@ -3324,6 +3324,10 @@ function pricePreviewOption(product, price) {
   if (!price) return { ...row, reason: 'Не удалось разобрать цену в NocoDB' };
   if (!price.unit) return { ...row, reason: 'Укажите в NocoDB, за какой вес задана цена' };
   if (!row.unit) return { ...row, reason: product.uom?.name ? 'Единица МойСклад не поддерживается' : 'Не удалось прочитать единицу МойСклад' };
+  const portion = granDucaPortion(product.name);
+  if (portion && portion !== row.unit) {
+    return { ...row, reason: `Единица Gran Duca в карточке не соответствует фасовке: ожидается ${portion}` };
+  }
   const value = convertNocoPrice(price, row.unit);
   if (value === null) return { ...row, reason: 'Единицы различаются, пересчёт невозможен' };
   if (!Number.isSafeInteger(value) || value <= 0) return { ...row, reason: 'Цена после пересчёта вне допустимого диапазона' };
@@ -3331,25 +3335,46 @@ function pricePreviewOption(product, price) {
   return row;
 }
 
+const PRICE_PRODUCT_ALIASES = [
+  ['Подарочный набор пармезанов Cantarelli 750гр 24мес, 30мес и 36мес', 'Подарочный набор Cantarelli 750гр 24мес, 30мес и 36мес'],
+  ['Белый шоколад Ritter Sport Haribo Pico-Balla White 100г', 'Ritter Sport Haribo Pico-Balla White (Белый Шоколад Риттер Спорт Харибо) 100г'],
+  ['Прошутто ди Парма Villani 18 мес., без кости ~8 кг', 'Прошутто Ди Парма Villani 18 месяцев нога без кости ~8кг'],
+];
+
 function buildPricePreview(records, products) {
   const catalog = Object.fromEntries(products.map(product => [String(product.name || '').trim(), product]));
+  const byName = name => {
+    const normalized = normalizePriceProductName(name);
+    return products.filter(product => namesMatchExactly(normalized, normalizePriceProductName(product.name || '')));
+  };
   const rows = records.map(({ id, fields }) => {
     const name = String(fields.Name ?? '').trim();
     const price = parseNocoPrice(fields);
     const row = { id, fields, name, sourceUnit: price?.unit, options: [], choiceIndex: -1 };
     if (!name) return { ...row, matchReason: 'В NocoDB нет названия' };
     const productName = name.replace(/\s+[-–—]\s*\d+(?:[.,]\d+)?\s*(?:₽|руб\.?|р\.?)\s*$/i, '').trim();
-    const exactName = normalizePriceProductName(productName);
-    let matches = products.filter(product => namesMatchExactly(exactName, normalizePriceProductName(product.name || '')));
-    const match = matches.length ? null : findProductMeta(productName, null, catalog);
-    if (match) {
-      const matchedName = normalizePriceProductName(match.name);
-      matches = products.filter(product => namesMatchExactly(matchedName, normalizePriceProductName(product.name || '')));
+    if (BUNDLE_SPLIT_MAP[normalizeBundleName(productName)]) return { ...row, matchReason: 'Сборный набор без своей карточки: в отгрузке используются карточки компонентов.' };
+    let matches = byName(productName);
+    if (!matches.length && /уценк[а-яё]*/i.test(productName)) {
+      return { ...row, matchReason: 'Уценка конкретного экземпляра. Нужна отдельная карточка или подтверждение обычной цены.' };
     }
+    const alias = !matches.length && PRICE_PRODUCT_ALIASES.find(([source]) =>
+      namesMatchExactly(normalizePriceProductName(source), normalizePriceProductName(productName)));
+    if (alias) {
+      matches = byName(alias[1]);
+      if (!matches.length) return { ...row, matchReason: `Карточка из подтверждённого соответствия не найдена: «${alias[1]}»` };
+    }
+    const match = matches.length ? null : findProductMeta(productName, null, catalog);
+    if (match) matches = byName(match.name);
     if (!matches.length) return { ...row, matchReason: 'Нет совпадения по названию в каталоге МойСклад' };
     row.options = matches.map(product => pricePreviewOption(product, price));
-    row.choiceIndex = matches.length === 1 ? 0 : -1;
-    row.viaShippingRule = Boolean(match?.viaManualMap);
+    const compatible = price?.unit ? row.options.filter(option => {
+      const portion = granDucaPortion(option.product.name);
+      return option.unit && (!portion || portion === option.unit) && convertNocoPrice(price, option.unit) !== null;
+    }) : [];
+    if (compatible.length) row.options = compatible;
+    row.choiceIndex = row.options.length === 1 ? 0 : -1;
+    row.viaShippingRule = Boolean(alias || match?.viaManualMap);
     row.review = Boolean(match && !row.viaShippingRule);
     return row;
   });
@@ -3380,17 +3405,21 @@ function refreshPricePreviewRows(rows) {
     const confirmed = group.filter(row => !row.review || row.options.length > 1);
     const sharedByRule = confirmed.some(row => row.viaShippingRule);
     for (const row of group) {
-      if (!sharedByRule || !confirmed.includes(row)) {
-        row.reason ||= 'Несколько строк NocoDB сопоставились с одной карточкой без общего правила отгрузки';
+      if (!confirmed.includes(row)) {
+        row.reason ||= 'Предложенная карточка уже относится к другой строке; подтвердите соответствие';
       }
     }
-    if (!sharedByRule) continue;
     const valid = confirmed.filter(row => !row.reason);
     const differentPrices = new Set(valid.map(row => row.newPrice)).size > 1;
+    if (valid.length < 2) continue;
+    if (differentPrices && !sharedByRule) {
+      for (const row of valid) row.reason = 'Для одной карточки указаны разные цены NocoDB; подтвердите нужную цену';
+      continue;
+    }
     for (const [index, row] of valid.entries()) {
       row.sharedCardNote = differentPrices
-        ? 'Общая карточка по правилу отгрузки. Выберите одну цену.'
-        : 'Общая карточка по правилу отгрузки. Цена записывается один раз.';
+        ? 'Общая карточка. Выберите одну цену.'
+        : 'Общая карточка. Цена записывается один раз.';
       row.selectManually ||= differentPrices || index > 0;
       if (!differentPrices && valid.length > 1) row.agreedPrices = valid;
     }
@@ -3592,11 +3621,12 @@ previewPricesBtn.addEventListener('click', async () => {
     logPriceUpdate('Сопоставляю товары и пересчитываю цены по единицам измерения.');
     pricePreview = buildPricePreview(records, products);
     for (const row of pricePreview) row.selected = !row.reason && !row.review && !row.selectManually;
-    const needChoice = pricePreview.filter(row => row.options.length > 1).length;
-    priceStatus.textContent = needChoice
-      ? `Позиций с Availability: ${records.length}. Строк с несколькими карточками: ${needChoice}.`
-      : `Позиций с Availability: ${records.length}.`;
-    logPriceUpdate(`Предпросмотр готов. Доступно позиций: ${records.length}. Можно применить: ${pricePreview.filter(row => !row.reason).length}. Нужно выбрать карточку: ${needChoice}.`, 'success');
+    const unchanged = pricePreview.filter(row => row.reason === 'Цена совпадает').length;
+    const automatic = pricePreview.filter(row => row.selected).length;
+    const manual = pricePreview.length - unchanged - automatic;
+    const needChoice = pricePreview.filter(row => row.choiceIndex < 0 && row.options.length > 1).length;
+    priceStatus.textContent = `Позиций с Availability: ${records.length}. Цена совпадает: ${unchanged}. Готово к обновлению: ${automatic}. Требуют проверки: ${manual}.`;
+    logPriceUpdate(`Предпросмотр готов. ${priceStatus.textContent}${needChoice ? ` Из них нужно выбрать карточку: ${needChoice}.` : ''}`, 'success');
   } catch (error) {
     priceStatus.textContent = `Предпросмотр недоступен. ${error.message}`;
     logPriceUpdate(priceStatus.textContent, 'error');
