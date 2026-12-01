@@ -753,7 +753,7 @@ function pyRound(x, ndigits) {
 
 // Версия программы — печатается в начале каждого прогона, чтобы по журналу было видно,
 // какая версия файла реально работала (если вкладка не обновлена или файл откатился).
-const APP_VERSION = '30.11.2026-1 (сопоставление карточек и единиц для цен)';
+const APP_VERSION = '01.12.2026-2 (название набора ElPozo)';
 
 let PRODUCTS_CACHE = {};
 let ARTICLE_CACHE = {}; // товары по артикулу (для маркетплейс-заказов вроде ОЗОН, где ищем не по названию)
@@ -852,6 +852,8 @@ const MANUAL_MAP = {
   'ландана блю с какао': 'Ландана блю с какао (коровий)',
   'пармезан 60mesi cantarelli': 'Пармезан 60mesi Cantarelli (limited edition) ~300гр',
   'пармезан 48mesi cantarelli opera unica ~250гр': 'Пармезан 48mesi Cantarelli Opera Unica',
+  'пармезан 48mesi cantarelli opera unica ~300гр': 'Пармезан 48mesi Cantarelli Opera Unica',
+  'подарочный набор пармезанов cantarelli 750гр 24мес, 30мес и 36мес': 'Подарочный набор Cantarelli 750гр 24мес, 30мес и 36мес',
   'геитост tine (ekte geitost) 250гр': 'Геитост TINE (EKTE Geitost) 250гр',
   'чеддер snоwdоniа веесhwооd': 'Чеддер SNОWDОNIА Веесhwооd 200гр',
   'occelli бароло в виноградном жмыхе (весовой)': 'Occelli Бароло в виноградном жмыхе (весовой)',
@@ -1362,6 +1364,23 @@ function extractTextPrice(content) {
 
   if (priceRub === null) return null;
   return pyRound(priceRub * 100);
+}
+
+function matchesRoundedOrderDiscount(block, items, reportKop) {
+  const promo = block.match(/^[^\S\n]*промокод\s*:[^\n]*?\(\s*[-−–—]?\s*(\d{1,2})\s*%\s*\)\s*=\s*[-−–—]\s*(\d+)\s*(?:₽|руб\.?|р\.?)?\s*$/im);
+  if (!promo) return false;
+  const percent = Number(promo[1]);
+  const reportedDiscountRub = Number(promo[2]);
+  let roundedSubtotalRub = 0;
+  let discountKop = 0;
+  for (const item of items) {
+    const grossKop = item.quantity * item.price;
+    roundedSubtotalRub += Math.round(grossKop / 100);
+    if (item.discount && item.discount !== percent) return false;
+    discountKop += grossKop * (item.discount || 0) / 100;
+  }
+  return discountKop > 0 && Math.round(discountKop / 100) === reportedDiscountRub &&
+    (roundedSubtotalRub - reportedDiscountRub) * 100 === reportKop;
 }
 
 function reportPriceMismatch(productName, textPriceKop, catalogPriceKop, stats) {
@@ -2014,7 +2033,7 @@ function unglueFusedItemMarkers(text) {
   //    там после "20." тоже цифра+точка+заглавная буква, но это НЕ начало
   //    позиции товара, а обычное предложение, и без этой проверки кусок текста
   //    "Время: 22 августа..." ошибочно улетает в парсер как несуществующий товар.
-  return text.replace(/(?<![\n\d])(\d+[)\.]\s*(?=[А-ЯЁа-яёA-Za-z][^\n]*?(?:₽|руб\b|\*\s*\d)))/g, '\n$1');
+  return text.replace(/(?<![\r\n\d])(\d+[)\.][^\S\r\n]*(?=[А-ЯЁа-яёA-Za-z][^\r\n]*?(?:₽|руб\b|\*[^\S\r\n]*\d)))/g, '\n$1');
 }
 
 /* ===================== ЗАКАЗЫ МАРКЕТПЛЕЙСОВ (ОЗОН И Т.П.) ===================== */
@@ -3014,12 +3033,17 @@ async function processReport(reportTextRaw) {
               // Отчёт округляет каждую весовую позицию до рубля, поэтому расхождение до 50 коп. на
               // позицию — это просто округление (10.11: 5 заказов с разницей 0.30–1.50 ₽), не шумим.
               const roundingKop = 50 * Math.max(1, itemsSell.length) + 1;
+              const isDiscountRounding = Math.abs(diffKop) > roundingKop &&
+                matchesRoundedOrderDiscount(block, itemsSell, reportKop);
               // Клиент заплатил круглую сумму (Итого кратно 50 ₽, разница до 50 ₽) — это округление
               // итога, а не ошибка (13.11: 7 таких заказов прятали одну настоящую несостыковку).
               const itogoRaw = LAST_REPORT_ITOGO_RUB;
-              const isTotalRounding = Math.abs(diffKop) > roundingKop && Math.abs(diffKop) <= 5000 &&
+              const isTotalRounding = !isDiscountRounding && Math.abs(diffKop) > roundingKop && Math.abs(diffKop) <= 5000 &&
                 itogoRaw !== null && Math.abs(itogoRaw / 50 - Math.round(itogoRaw / 50)) < 1e-9;
-              const hasMismatch = Math.abs(diffKop) > roundingKop && !isTotalRounding;
+              const hasMismatch = Math.abs(diffKop) > roundingKop && !isTotalRounding && !isDiscountRounding;
+              if (isDiscountRounding) {
+                log(`  [округление скидки] Заказ [${header}] (${name}): отчёт округлил суммы позиций и скидку до рублей. Разница ${(Math.abs(diffKop) / 100).toFixed(2)} ₽.`);
+              }
               if (isTotalRounding) {
                 const sign = diffKop >= 0 ? '+' : '';
                 log(`  [округление итога] Заказ [${header}] (${name}): клиент заплатил круглую сумму — по позициям ${(calculatedKop / 100).toFixed(2)} ₽, в отчёте ${(reportKop / 100).toFixed(2)} ₽ (разница ${sign}${(diffKop / 100).toFixed(2)} ₽).`);
