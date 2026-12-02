@@ -777,7 +777,7 @@ function pyRound(x, ndigits) {
 
 // Версия программы — печатается в начале каждого прогона, чтобы по журналу было видно,
 // какая версия файла реально работала (если вкладка не обновлена или файл откатился).
-const APP_VERSION = '02.12.2026-3 (сжатие фото для МойСклада)';
+const APP_VERSION = '02.12.2026-4 (локальная загрузка фото NocoDB)';
 
 let PRODUCTS_CACHE = {};
 let ARTICLE_CACHE = {}; // товары по артикулу (для маркетплейс-заказов вроде ОЗОН, где ищем не по названию)
@@ -3280,7 +3280,12 @@ async function loadNocoRecords(url, token, include, onProgress) {
       throw new Error('NocoDB вернул некорректную ссылку на следующую страницу.');
     }
     visited.add(page.href);
-    const response = await fetch(page.href, { headers: { 'xc-token': token }, redirect: 'error' });
+    const requestUrl = photoRelayAvailable && url.searchParams.get('fields') === 'Name,Photo'
+      ? `/photo-relay/records${page.search}` : page.href;
+    const response = await fetch(requestUrl, { headers: { 'xc-token': token }, redirect: 'error' });
+    if (requestUrl.startsWith('/photo-relay/') && !response.ok && response.headers.get('content-type')?.startsWith('text/plain')) {
+      throw new Error(await response.text());
+    }
     if (!response.ok) throw new Error(`NocoDB вернул ошибку ${response.status}. Проверь доступ токена к таблице Price.`);
     const data = await response.json();
     if (!Array.isArray(data.records)) throw new Error('NocoDB вернул ответ без списка товаров.');
@@ -3533,6 +3538,7 @@ function priceSourceUnchanged(row, fields) {
 
 const MAX_PRODUCT_PHOTOS = 10;
 const MAX_UPLOAD_PHOTO_BYTES = 16 * 1024;
+const photoRelayAvailable = globalThis.location?.origin === 'http://127.0.0.1:18742';
 
 async function photoRequest(request, stage) {
   try {
@@ -3624,7 +3630,11 @@ function buildPhotoPreview(records, products) {
     rows.push(row);
   }
   for (const group of byPath.values()) {
-    if (group.length > 1) for (const row of group) row.shared = true;
+    const trusted = group.filter(row => !row.review);
+    for (const row of group) {
+      row.shared = group.length > 1;
+      row.bulkEligible = trusted.length === 1 && trusted[0] === row;
+    }
   }
   return { rows, empty };
 }
@@ -3643,8 +3653,10 @@ async function readNocoPhoto(photo) {
   const failures = new Set();
   for (const url of photo.urls) {
     try {
-      const response = await fetch(url, { credentials: 'omit', referrerPolicy: 'no-referrer', cache: 'no-store' });
-      if (response.url && !trustedPhotoUrl(response.url, 'noco')) {
+      const response = photoRelayAvailable
+        ? await fetch('/photo-relay/image', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url }), cache: 'no-store', credentials: 'omit' })
+        : await fetch(url, { credentials: 'omit', referrerPolicy: 'no-referrer', cache: 'no-store' });
+      if (!photoRelayAvailable && response.url && !trustedPhotoUrl(response.url, 'noco')) {
         failures.add('перенаправление за пределы хранилища фото');
       } else if (response.ok) {
         const blob = await response.blob();
@@ -3652,13 +3664,15 @@ async function readNocoPhoto(photo) {
         if (imageFileExtension(header)) return blob;
         failures.add('ответ не содержит поддерживаемого изображения');
       } else {
-        failures.add(`HTTP ${response.status}`);
+        failures.add(photoRelayAvailable ? await response.text() : `HTTP ${response.status}`);
       }
     } catch (error) {
       failures.add(error.name === 'TypeError' ? 'сеть или ограничение доступа из браузера' : 'ошибка чтения');
     }
   }
-  throw new Error(`Не удалось скачать фото «${photo.title}» из NocoDB (${[...failures].join(', ') || 'нет ссылки'}).`);
+  const localHint = !photoRelayAvailable && failures.has('сеть или ограничение доступа из браузера')
+    ? ' Откройте программу через «Обновление фото.cmd».' : '';
+  throw new Error(`Не удалось скачать фото «${photo.title}» из NocoDB (${[...failures].join(', ') || 'нет ссылки'}).${localHint}`);
 }
 
 async function compressCatalogPhoto(blob) {
@@ -3997,9 +4011,10 @@ let photoPreview = [];
 let photoBusy = false;
 
 function renderPhotoControls() {
-  const selected = photoPreview.filter(row => row.selected).length;
+  const selectedPaths = new Set(photoPreview.filter(row => row.selected).map(row => row.path));
+  const selected = selectedPaths.size;
   previewPhotosBtn.disabled = closePhotosBtn.disabled = photoBusy;
-  selectPhotosBtn.disabled = photoBusy || !photoPreview.some(row => !row.reason && !row.review && !row.shared);
+  selectPhotosBtn.disabled = photoBusy || !photoPreview.some(row => !row.reason && row.bulkEligible && !selectedPaths.has(row.path));
   applyPhotosBtn.disabled = photoBusy || !selected;
   applyPhotosBtn.textContent = selected ? `Заменить фото (${selected})` : 'Заменить фото в выбранных карточках';
   for (const row of photoPreview) {
@@ -4040,7 +4055,7 @@ function renderPhotoPreview() {
   for (const row of photoPreview) {
     const tr = document.createElement('tr');
     const cells = ['', row.name || 'Без названия', row.product?.name || '—', '', '',
-      row.reason || (row.shared ? 'Общая карточка. Выберите один комплект фото.' : row.review ? 'Проверьте совпадение названий.' : 'Готово к замене')]
+      row.reason || (row.review ? 'Проверьте совпадение названий.' : row.shared ? 'Общая карточка. Выберите один комплект фото.' : 'Готово к замене')]
       .map(value => {
         const cell = document.createElement('td');
         cell.textContent = value;
@@ -4114,7 +4129,10 @@ previewPhotosBtn.addEventListener('click', async () => {
 });
 
 selectPhotosBtn.addEventListener('click', () => {
-  for (const row of photoPreview) if (!row.reason && !row.review && !row.shared) row.selected = true;
+  const selectedPaths = new Set(photoPreview.filter(row => row.selected).map(row => row.path));
+  for (const row of photoPreview) {
+    if (!row.reason && row.bulkEligible && !selectedPaths.has(row.path)) row.selected = true;
+  }
   renderPhotoControls();
 });
 
