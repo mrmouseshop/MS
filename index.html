@@ -59,8 +59,8 @@
   .toolbar button { margin-top: 0; flex: 1; padding: 10px; font-size: 13px; }
   .settings-actions { flex-wrap: wrap; }
   .settings-actions button { flex-basis: 110px; }
-  #priceDialog { width: min(960px, calc(100% - 24px)); max-height: 90vh; padding: 18px; border: 0; border-radius: 12px; color: inherit; }
-  #priceDialog::backdrop { background: #0008; }
+  .catalog-dialog { width: min(960px, calc(100% - 24px)); max-height: 90vh; padding: 18px; border: 0; border-radius: 12px; color: inherit; }
+  .catalog-dialog::backdrop { background: #0008; }
   #priceProgress { width: 100%; }
   #priceJournal { margin: 10px 0; }
   #priceJournal h3 { margin: 0 0 6px; font-size: 14px; }
@@ -69,11 +69,13 @@
   #priceLog .price-log-success { color: #166534; }
   #priceLog .price-log-warning { color: #854d0e; }
   #priceLog .price-log-error { color: #991b1b; }
-  #priceRowsWrap { overflow: auto; max-height: 48vh; margin: 12px 0; }
+  .catalog-preview { overflow: auto; max-height: 48vh; margin: 12px 0; }
   #priceRows select { width: 100%; min-width: 12em; max-width: 26em; font: inherit; }
-  #priceDialog table { width: 100%; border-collapse: collapse; font-size: 13px; }
-  #priceDialog th, #priceDialog td { padding: 7px; border-bottom: 1px solid #ddd; text-align: left; vertical-align: top; }
-  #priceDialog th { position: sticky; top: 0; background: #f5f5f7; }
+  .catalog-dialog table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  .catalog-dialog th, .catalog-dialog td { padding: 7px; border-bottom: 1px solid #ddd; text-align: left; vertical-align: top; }
+  .catalog-dialog th { position: sticky; top: 0; background: #f5f5f7; }
+  .photo-thumbnails { display: flex; flex-wrap: wrap; gap: 5px; }
+  .photo-thumbnails img { width: 52px; height: 52px; border-radius: 5px; object-fit: contain; background: #f5f5f7; }
   .badge { display: inline-block; font-size: 11px; padding: 2px 8px; border-radius: 20px; background: #eee; color: #555; margin-left: 6px; }
   .pending-item {
     border: 1px solid #fed7aa; background: #fff7ed; border-radius: 10px;
@@ -212,6 +214,7 @@
       <button id="saveSettingsBtn">Сохранить</button>
       <button id="testConnBtn" class="secondary">Проверить связь</button>
       <button id="updatePricesBtn" class="secondary">Обновить цены</button>
+      <button id="updatePhotosBtn" class="secondary">Обновить фото</button>
     </div>
     <p id="settingsStatus" class="hint"></p>
   </details>
@@ -227,7 +230,7 @@
     <p id="status"></p>
   </div>
 
-  <dialog id="priceDialog" aria-labelledby="priceDialogTitle">
+  <dialog id="priceDialog" class="catalog-dialog" aria-labelledby="priceDialogTitle">
     <h2 id="priceDialogTitle">Обновить цены из NocoDB</h2>
     <p class="hint">В предпросмотр попадают позиции с галочкой Availability. Запись начнётся после применения выбранных изменений.</p>
     <button id="previewPricesBtn" class="secondary">Показать изменения</button>
@@ -237,7 +240,7 @@
       <h3 id="priceLogTitle">Журнал обновления цен</h3>
       <div id="priceLog" role="log" aria-labelledby="priceLogTitle" tabindex="0"></div>
     </section>
-    <div id="priceRowsWrap" hidden>
+    <div id="priceRowsWrap" class="catalog-preview" hidden>
       <table>
         <thead><tr><th scope="col">Применить</th><th scope="col">NocoDB</th><th scope="col">МойСклад</th><th scope="col">Единицы NocoDB → МойСклад</th><th scope="col">Цена в МойСклад</th><th scope="col">Статус</th></tr></thead>
         <tbody id="priceRows"></tbody>
@@ -246,6 +249,26 @@
     <div class="toolbar">
       <button id="closePricesBtn" class="secondary">Закрыть</button>
       <button id="applyPricesBtn" disabled>Применить выбранные цены</button>
+    </div>
+  </dialog>
+
+  <dialog id="photoDialog" class="catalog-dialog" aria-labelledby="photoDialogTitle">
+    <h2 id="photoDialogTitle">Обновить фото из NocoDB</h2>
+    <p class="hint">В выбранных карточках все старые фото будут заменены снимками из поля Photo. Пустые поля пропускаются.</p>
+    <div class="toolbar">
+      <button id="previewPhotosBtn" class="secondary">Показать предпросмотр</button>
+      <button id="selectPhotosBtn" class="secondary" disabled>Выбрать однозначные совпадения</button>
+    </div>
+    <p id="photoStatus" class="hint" role="status"></p>
+    <div id="photoRowsWrap" class="catalog-preview" hidden>
+      <table>
+        <thead><tr><th scope="col">Применить</th><th scope="col">Товар из NocoDB</th><th scope="col">Карточка МойСклад</th><th scope="col">Текущие фото</th><th scope="col">Фото из NocoDB</th><th scope="col">Статус</th></tr></thead>
+        <tbody id="photoRows"></tbody>
+      </table>
+    </div>
+    <div class="toolbar">
+      <button id="closePhotosBtn" class="secondary">Закрыть</button>
+      <button id="applyPhotosBtn" disabled>Заменить фото в выбранных карточках</button>
     </div>
   </dialog>
 
@@ -753,7 +776,7 @@ function pyRound(x, ndigits) {
 
 // Версия программы — печатается в начале каждого прогона, чтобы по журналу было видно,
 // какая версия файла реально работала (если вкладка не обновлена или файл откатился).
-const APP_VERSION = '02.12.2026-1 (возмещения доставки и сверка каталога)';
+const APP_VERSION = '02.12.2026-2 (обновление фотографий из NocoDB)';
 
 let PRODUCTS_CACHE = {};
 let ARTICLE_CACHE = {}; // товары по артикулу (для маркетплейс-заказов вроде ОЗОН, где ищем не по названию)
@@ -3239,11 +3262,15 @@ async function processReport(reportTextRaw) {
 
 const NOCO_PRICE_RECORDS = 'https://app.nocodb.com/api/v3/data/p1wij5aaeqtpb0f/mzyn24rg2qoo8xs/records';
 
-async function loadAvailablePrices(token, onProgress) {
+function loadAvailablePrices(token, onProgress) {
   const url = new URL(NOCO_PRICE_RECORDS);
   url.searchParams.set('view_id', 'vwtofbeikix3fup8');
   url.searchParams.set('fields', 'Name,Price,Availability,Весовой');
   url.searchParams.set('where', '(Availability,checked)');
+  return loadNocoRecords(url, token, record => record.fields?.Availability === true, onProgress);
+}
+
+async function loadNocoRecords(url, token, include, onProgress) {
   const visited = new Set();
   const records = [];
   let page = url;
@@ -3256,18 +3283,18 @@ async function loadAvailablePrices(token, onProgress) {
     if (!response.ok) throw new Error(`NocoDB вернул ошибку ${response.status}. Проверь доступ токена к таблице Price.`);
     const data = await response.json();
     if (!Array.isArray(data.records)) throw new Error('NocoDB вернул ответ без списка товаров.');
-    records.push(...data.records.filter(record => record.fields?.Availability === true));
+    records.push(...data.records.filter(include));
     onProgress?.(records.length);
     page = data.next ? new URL(data.next, page) : null;
   }
   return records;
 }
 
-async function loadMoySkladProducts(onProgress) {
+async function loadMoySkladProducts(onProgress, expand = 'uom') {
   const products = [];
   const limit = 100;
   for (let offset = 0; ; offset += limit) {
-    const response = await msFetch(apiUrl(`/entity/product?expand=uom&limit=${limit}&offset=${offset}`), { headers: msHeaders() });
+    const response = await msFetch(apiUrl(`/entity/product?expand=${expand}&limit=${limit}&offset=${offset}`), { headers: msHeaders() });
     if (!response.ok) throw new Error(`Не удалось прочитать карточки МойСклад (${response.status}).`);
     const data = await response.json();
     if (!Array.isArray(data.rows)) throw new Error('МойСклад вернул ответ без списка товаров.');
@@ -3276,9 +3303,11 @@ async function loadMoySkladProducts(onProgress) {
     if (data.rows.length < limit && !data.meta?.nextHref) break;
     if (data.rows.length !== limit) throw new Error('МойСклад вернул неполную страницу товаров.');
   }
-  const uoms = new Map();
-  onProgress?.('Проверяю единицы измерения карточек МойСклад.');
-  for (const product of products) product.uom = await resolvePriceUom(product.uom, uoms);
+  if (expand === 'uom') {
+    const uoms = new Map();
+    onProgress?.('Проверяю единицы измерения карточек МойСклад.');
+    for (const product of products) product.uom = await resolvePriceUom(product.uom, uoms);
+  }
   return products;
 }
 
@@ -3342,10 +3371,13 @@ function normalizePriceProductName(name) {
     .replace(/[‐‑–—]/g, '-');
 }
 
-function pricePreviewOption(product, price) {
-  const row = { product, unit: productPriceUnit(product), reason: '' };
+function catalogProductPath(product) {
   const productId = product.id || product.meta?.href?.match(/\/entity\/product\/([a-f0-9-]+)\/?(?:[?#].*)?$/i)?.[1];
-  if (productId && /^[a-f0-9-]+$/i.test(productId)) row.path = '/entity/product/' + productId;
+  if (productId && /^[a-f0-9-]+$/i.test(productId)) return '/entity/product/' + productId;
+}
+
+function pricePreviewOption(product, price) {
+  const row = { product, unit: productPriceUnit(product), path: catalogProductPath(product), reason: '' };
   const prices = product.salePrices || [];
   const current = prices[salePriceIndex(prices)];
   row.oldPrice = current?.value;
@@ -3374,32 +3406,42 @@ const PRICE_PRODUCT_ALIASES = [
   ['Прошутто ди Парма Villani 18 мес., без кости ~8 кг', 'Прошутто Ди Парма Villani 18 месяцев нога без кости ~8кг'],
 ];
 
-function buildPricePreview(records, products) {
+function makeNocoProductMatcher(products) {
   const catalog = Object.fromEntries(products.map(product => [String(product.name || '').trim(), product]));
   const byName = name => {
     const normalized = normalizePriceProductName(name);
     return products.filter(product => namesMatchExactly(normalized, normalizePriceProductName(product.name || '')));
   };
-  const rows = records.map(({ id, fields }) => {
-    const name = String(fields.Name ?? '').trim();
-    const price = parseNocoPrice(fields);
-    const row = { id, fields, name, sourceUnit: price?.unit, options: [], choiceIndex: -1 };
-    if (!name) return { ...row, matchReason: 'В NocoDB нет названия' };
+  return name => {
+    if (!name) return { matchReason: 'В NocoDB нет названия' };
     const productName = name.replace(/\s+[-–—]\s*\d+(?:[.,]\d+)?\s*(?:₽|руб\.?|р\.?)\s*$/i, '').trim();
-    if (BUNDLE_SPLIT_MAP[normalizeBundleName(productName)]) return { ...row, matchReason: 'Сборный набор без своей карточки: в отгрузке используются карточки компонентов.' };
+    if (BUNDLE_SPLIT_MAP[normalizeBundleName(productName)]) return { matchReason: 'Сборный набор без своей карточки: в отгрузке используются карточки компонентов.' };
     let matches = byName(productName);
     if (!matches.length && /уценк[а-яё]*/i.test(productName)) {
-      return { ...row, matchReason: 'Уценка конкретного экземпляра. Нужна отдельная карточка или подтверждение обычной цены.' };
+      return { matchReason: 'Уценка конкретного экземпляра. Нужна отдельная карточка или подтверждённое соответствие.' };
     }
     const alias = !matches.length && PRICE_PRODUCT_ALIASES.find(([source]) =>
       namesMatchExactly(normalizePriceProductName(source), normalizePriceProductName(productName)));
     if (alias) {
       matches = byName(alias[1]);
-      if (!matches.length) return { ...row, matchReason: `Карточка из подтверждённого соответствия не найдена: «${alias[1]}»` };
+      if (!matches.length) return { matchReason: `Карточка из подтверждённого соответствия не найдена: «${alias[1]}»` };
     }
     const match = matches.length ? null : findProductMeta(productName, null, catalog);
     if (match) matches = byName(match.name);
-    if (!matches.length) return { ...row, matchReason: 'Нет совпадения по названию в каталоге МойСклад' };
+    if (!matches.length) return { matchReason: 'Нет совпадения по названию в каталоге МойСклад' };
+    const viaShippingRule = Boolean(alias || match?.viaManualMap);
+    return { matches, viaShippingRule, review: Boolean(match && !viaShippingRule) };
+  };
+}
+
+function buildPricePreview(records, products) {
+  const matchProduct = makeNocoProductMatcher(products);
+  const rows = records.map(({ id, fields }) => {
+    const name = String(fields.Name ?? '').trim();
+    const price = parseNocoPrice(fields);
+    const { matches, matchReason, viaShippingRule, review } = matchProduct(name);
+    const row = { id, fields, name, sourceUnit: price?.unit, options: [], choiceIndex: -1 };
+    if (matchReason) return { ...row, matchReason };
     row.options = matches.map(product => pricePreviewOption(product, price));
     const compatible = price?.unit ? row.options.filter(option => {
       const portion = granDucaPortion(option.product.name);
@@ -3407,8 +3449,8 @@ function buildPricePreview(records, products) {
     }) : [];
     if (compatible.length) row.options = compatible;
     row.choiceIndex = row.options.length === 1 ? 0 : -1;
-    row.viaShippingRule = Boolean(alias || match?.viaManualMap);
-    row.review = Boolean(match && !row.viaShippingRule);
+    row.viaShippingRule = viaShippingRule;
+    row.review = review;
     return row;
   });
   refreshPricePreviewRows(rows);
@@ -3484,6 +3526,151 @@ async function writePreviewedPrice(row) {
 function priceSourceUnchanged(row, fields) {
   return fields && fields.Name === row.fields.Name && fields.Price === row.fields.Price &&
     fields['Весовой'] === row.fields['Весовой'];
+}
+
+/* ===================== ФОТО ИЗ NOCODB ===================== */
+
+const MAX_PRODUCT_PHOTOS = 10;
+
+function loadNocoPhotoRecords(token) {
+  const url = new URL(NOCO_PRICE_RECORDS);
+  url.searchParams.set('fields', 'Name,Photo');
+  return loadNocoRecords(url, token, record => Boolean(record.fields));
+}
+
+function trustedPhotoUrl(value, source) {
+  if (!value) return '';
+  try {
+    const url = new URL(value, source === 'noco' ? NOCO_PRICE_RECORDS.split('/api/')[0] + '/' : undefined);
+    if (url.protocol !== 'https:' || url.username || url.password || url.port) return '';
+    const host = url.hostname;
+    const domains = source === 'noco' ? ['nocodb.com', 'amazonaws.com', 'r2.cloudflarestorage.com', 'r2.dev'] : ['moysklad.ru'];
+    return domains.some(domain => host === domain || host.endsWith('.' + domain)) ? url.href : '';
+  } catch {
+    return '';
+  }
+}
+
+function nocoPhotoSet(value) {
+  if (value == null || value === '') return [];
+  if (typeof value === 'string') {
+    try { value = JSON.parse(value); } catch { return null; }
+  }
+  if (value == null) return [];
+  if (!Array.isArray(value)) return null;
+  return value.map(file => {
+    const urls = [file?.signedUrl, file?.signedPath, file?.url, file?.path];
+    const url = urls.map(value => trustedPhotoUrl(value, 'noco')).find(Boolean) || '';
+    const identity = file?.path || file?.url || (url && new URL(url).pathname);
+    const title = file?.title || file?.name || 'Фото';
+    return { url, title, signature: [file?.id, identity, title, file?.size, file?.mimetype] };
+  });
+}
+
+function productPhotoList(images) {
+  if (Array.isArray(images?.rows) && (!Number.isInteger(images.meta?.size) || images.rows.length === images.meta.size)) return images.rows;
+  return images?.meta?.size === 0 ? [] : null;
+}
+
+async function loadProductPhotos(path) {
+  const response = await msFetch(apiUrl(`${path}/images`), { headers: msHeaders() });
+  if (!response.ok) throw new Error(`Не удалось прочитать текущие фото (${response.status}).`);
+  const images = productPhotoList(await response.json());
+  if (!images) throw new Error('МойСклад вернул неполный список фотографий.');
+  return images;
+}
+
+function productPhotoSignature(images) {
+  return JSON.stringify(images.map(image => [image.meta?.href, image.filename, image.size, image.updated]));
+}
+
+function buildPhotoPreview(records, products) {
+  const matchProduct = makeNocoProductMatcher(products);
+  const byPath = new Map();
+  const rows = [];
+  let empty = 0;
+  for (const { id, fields } of records) {
+    const name = String(fields.Name ?? '').trim();
+    const photos = nocoPhotoSet(fields.Photo);
+    if (photos?.length === 0) { empty++; continue; }
+    const { matches, review, matchReason } = matchProduct(name);
+    const row = { id, name, photos, review, selected: false, product: matches?.length === 1 ? matches[0] : null };
+    if (row.product) {
+      row.path = catalogProductPath(row.product);
+      row.current = productPhotoList(row.product.images);
+    }
+    row.reason = !photos ? 'Поле Photo не удалось прочитать.' :
+      photos.length > MAX_PRODUCT_PHOTOS ? `В Photo больше ${MAX_PRODUCT_PHOTOS} снимков.` :
+      photos.some(photo => !photo.url) ? 'У одного или нескольких снимков нет доступной ссылки NocoDB.' :
+      matchReason || (!row.product ? 'Несколько подходящих карточек МойСклад.' : !row.path ? 'В карточке отсутствует ID.' : '');
+    if (!row.reason) {
+      if (!byPath.has(row.path)) byPath.set(row.path, []);
+      byPath.get(row.path).push(row);
+    }
+    rows.push(row);
+  }
+  for (const group of byPath.values()) {
+    if (group.length > 1) for (const row of group) row.shared = true;
+  }
+  return { rows, empty };
+}
+
+function imageFileExtension(bytes) {
+  if (bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255) return 'jpg';
+  if ([137, 80, 78, 71, 13, 10, 26, 10].every((value, index) => bytes[index] === value)) return 'png';
+  const prefix = String.fromCharCode(...bytes.slice(0, 12));
+  if (/^GIF8[79]a/.test(prefix)) return 'gif';
+  if (/^RIFF....WEBP/s.test(prefix)) return 'webp';
+  if (prefix.startsWith('BM')) return 'bmp';
+  return '';
+}
+
+async function downloadNocoPhotos(photos) {
+  const images = [];
+  for (const photo of photos) {
+    const response = await fetch(photo.url, { credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error' });
+    if (!response.ok) throw new Error(`NocoDB не отдал файл «${photo.title}» (${response.status}).`);
+    const blob = await response.blob();
+    const buffer = await blob.arrayBuffer();
+    const extension = imageFileExtension(new Uint8Array(buffer, 0, Math.min(buffer.byteLength, 12)));
+    if (!extension) throw new Error(`«${photo.title}» имеет неподдерживаемый формат изображения.`);
+    const hash = await crypto.subtle.digest('SHA-256', buffer);
+    const fingerprint = Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('');
+    const content = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result.split(',')[1]);
+      reader.onerror = () => reject(new Error(`Не удалось прочитать «${photo.title}».`));
+      reader.readAsDataURL(blob);
+    });
+    images.push({ filename: `noco-${fingerprint}-${images.length + 1}.${extension}`, content });
+  }
+  return images;
+}
+
+async function replaceProductPhotos(row, photos) {
+  const images = await downloadNocoPhotos(photos);
+  if (!images.length) throw new Error('В источнике нет фотографий.');
+  const url = apiUrl(row.path);
+  const response = await msFetch(`${url}?expand=images`, { headers: msHeaders() });
+  if (!response.ok) throw new Error(`Не удалось проверить карточку (${response.status}).`);
+  const product = await response.json();
+  const current = productPhotoList(product.images) ?? await loadProductPhotos(row.path);
+  if (product.archived || product.name !== row.product.name || productPhotoSignature(current) !== productPhotoSignature(row.current)) {
+    throw new Error('Карточка или фото изменились. Обновите предпросмотр.');
+  }
+  if (images.length === current.length && images.every((image, index) => image.filename === current[index].filename)) {
+    return { status: 'Фото совпадают', current };
+  }
+  const updated = await msFetch(url, { method: 'PUT', headers: msHeaders(), body: JSON.stringify({ images }) });
+  if (!updated.ok) throw new Error(`МойСклад отклонил замену фото (${updated.status}).`);
+  try {
+    const saved = await loadProductPhotos(row.path);
+    const names = new Set(saved.map(image => image.filename));
+    if (saved.length === images.length && images.every(image => names.has(image.filename))) return { status: 'Фото заменены', current: saved };
+  } catch {
+    // Успешная запись и недоступное чтение требуют отдельного статуса.
+  }
+  return { status: 'МойСклад принял запрос. Проверьте фото в карточке.', current: null };
 }
 
 /* ===================== UI ===================== */
@@ -3601,22 +3788,26 @@ function renderPricePreview() {
   refreshPriceControls();
 }
 
-updatePricesBtn.addEventListener('click', () => {
+function catalogConnectionReady() {
   loadConfig();
   const settingsBlock = document.getElementById('settingsBlock');
   if (!CONFIG.workerUrl || !CONFIG.token) {
     settingsStatusEl.textContent = 'Укажите адрес прокси и токен МойСклад.';
     settingsBlock.open = true;
-    return;
+    return false;
   }
   if (!nocoPriceToken.value.trim()) {
     settingsStatusEl.textContent = 'Введите токен NocoDB для чтения таблицы Price.';
     settingsBlock.open = true;
     nocoPriceToken.focus();
-    return;
+    return false;
   }
   settingsStatusEl.textContent = '';
-  priceDialog.showModal();
+  return true;
+}
+
+updatePricesBtn.addEventListener('click', () => {
+  if (catalogConnectionReady()) priceDialog.showModal();
 });
 
 closePricesBtn.addEventListener('click', () => priceDialog.close());
@@ -3730,6 +3921,183 @@ applyPricesBtn.addEventListener('click', async () => {
   }
 });
 
+const updatePhotosBtn = document.getElementById('updatePhotosBtn');
+const photoDialog = document.getElementById('photoDialog');
+const previewPhotosBtn = document.getElementById('previewPhotosBtn');
+const selectPhotosBtn = document.getElementById('selectPhotosBtn');
+const applyPhotosBtn = document.getElementById('applyPhotosBtn');
+const closePhotosBtn = document.getElementById('closePhotosBtn');
+const photoStatus = document.getElementById('photoStatus');
+const photoRows = document.getElementById('photoRows');
+let photoPreview = [];
+let photoBusy = false;
+
+function renderPhotoControls() {
+  const selected = photoPreview.filter(row => row.selected).length;
+  previewPhotosBtn.disabled = closePhotosBtn.disabled = photoBusy;
+  selectPhotosBtn.disabled = photoBusy || !photoPreview.some(row => !row.reason && !row.review && !row.shared);
+  applyPhotosBtn.disabled = photoBusy || !selected;
+  applyPhotosBtn.textContent = selected ? `Заменить фото (${selected})` : 'Заменить фото в выбранных карточках';
+  for (const row of photoPreview) {
+    if (row.checkbox) {
+      row.checkbox.disabled = photoBusy;
+      row.checkbox.checked = row.selected;
+    }
+  }
+}
+
+function appendPhotoThumbnails(cell, photos) {
+  if (!photos?.length) {
+    cell.textContent = photos ? 'Нет фото' : 'Нет данных';
+    return;
+  }
+  const list = document.createElement('div');
+  list.className = 'photo-thumbnails';
+  for (const { url, title } of photos) {
+    if (!url) {
+      const label = document.createElement('span');
+      label.textContent = title;
+      list.append(label);
+      continue;
+    }
+    const image = document.createElement('img');
+    image.alt = title;
+    image.title = title;
+    image.loading = 'lazy';
+    image.referrerPolicy = 'no-referrer';
+    image.src = url;
+    list.append(image);
+  }
+  cell.append(list);
+}
+
+function renderPhotoPreview() {
+  const fragment = document.createDocumentFragment();
+  for (const row of photoPreview) {
+    const tr = document.createElement('tr');
+    const cells = ['', row.name || 'Без названия', row.product?.name || '—', '', '',
+      row.reason || (row.shared ? 'Общая карточка. Выберите один комплект фото.' : row.review ? 'Проверьте совпадение названий.' : 'Готово к замене')]
+      .map(value => {
+        const cell = document.createElement('td');
+        cell.textContent = value;
+        tr.append(cell);
+        return cell;
+      });
+    if (!row.reason) {
+      const check = document.createElement('input');
+      check.type = 'checkbox';
+      check.setAttribute('aria-label', `Заменить фото для ${row.name}`);
+      check.addEventListener('change', () => {
+        if (check.checked && row.shared) {
+          for (const other of photoPreview) if (other.path === row.path) other.selected = false;
+        }
+        row.selected = check.checked;
+        renderPhotoControls();
+      });
+      row.checkbox = check;
+      cells[0].append(check);
+    }
+    appendPhotoThumbnails(cells[3], row.current?.map(image => ({
+      title: image.filename || 'Текущее фото',
+      url: trustedPhotoUrl(image.miniature?.downloadHref || image.tiny?.href, 'ms'),
+    })));
+    appendPhotoThumbnails(cells[4], row.photos);
+    fragment.append(tr);
+  }
+  photoRows.replaceChildren(fragment);
+  document.getElementById('photoRowsWrap').hidden = !photoPreview.length;
+  renderPhotoControls();
+}
+
+updatePhotosBtn.addEventListener('click', () => {
+  if (catalogConnectionReady()) photoDialog.showModal();
+});
+closePhotosBtn.addEventListener('click', () => photoDialog.close());
+photoDialog.addEventListener('cancel', event => { if (photoBusy) event.preventDefault(); });
+photoDialog.addEventListener('close', () => {
+  photoPreview = [];
+  photoStatus.textContent = '';
+  renderPhotoPreview();
+});
+
+previewPhotosBtn.addEventListener('click', async () => {
+  photoBusy = true;
+  photoPreview = [];
+  renderPhotoPreview();
+  photoStatus.textContent = 'Загружаю карточки и фотографии…';
+  try {
+    const [records, products] = await Promise.all([
+      loadNocoPhotoRecords(nocoPriceToken.value.trim()), loadMoySkladProducts(null, 'images'),
+    ]);
+    const { rows, empty } = buildPhotoPreview(records, products);
+    const fetched = new Map();
+    for (const row of rows) {
+      if (row.reason || row.current) continue;
+      if (!fetched.has(row.path)) fetched.set(row.path, await loadProductPhotos(row.path).catch(error => error));
+      const result = fetched.get(row.path);
+      if (result instanceof Error) row.reason = result.message;
+      else row.current = result;
+    }
+    photoPreview = rows;
+    photoStatus.textContent = `Строк с фото: ${rows.length}. Пустых полей Photo: ${empty}. Выберите карточки для замены.`;
+  } catch (error) {
+    photoStatus.textContent = `Предпросмотр недоступен. ${error.message}`;
+  } finally {
+    photoBusy = false;
+    renderPhotoPreview();
+  }
+});
+
+selectPhotosBtn.addEventListener('click', () => {
+  for (const row of photoPreview) if (!row.reason && !row.review && !row.shared) row.selected = true;
+  renderPhotoControls();
+});
+
+applyPhotosBtn.addEventListener('click', async () => {
+  const selected = photoPreview.filter(row => row.selected && !row.reason);
+  if (photoBusy || !selected.length) return;
+  photoBusy = true;
+  renderPhotoControls();
+  let replaced = 0;
+  let unchanged = 0;
+  photoStatus.textContent = 'Проверяю, что снимки в NocoDB не изменились…';
+  try {
+    const fresh = new Map((await loadNocoPhotoRecords(nocoPriceToken.value.trim())).map(record => [record.id, record.fields]));
+    for (const [index, row] of selected.entries()) {
+      row.selected = false;
+      photoStatus.textContent = `Проверяю карточку ${index + 1} из ${selected.length} · ${row.name}`;
+      const fields = fresh.get(row.id);
+      const photos = nocoPhotoSet(fields?.Photo);
+      if (String(fields?.Name ?? '').trim() !== row.name || !photos?.every(photo => photo.url) ||
+          JSON.stringify(photos.map(photo => photo.signature)) !== JSON.stringify(row.photos.map(photo => photo.signature))) {
+        row.reason = 'Фотографии в NocoDB изменились. Обновите предпросмотр.';
+        continue;
+      }
+      try {
+        const result = await replaceProductPhotos(row, photos);
+        row.reason = result.status;
+        row.current = result.current;
+        if (result.status === 'Фото заменены') replaced++;
+        if (result.status === 'Фото совпадают') unchanged++;
+        for (const other of photoPreview) {
+          if (other !== row && other.path === row.path && !other.reason) {
+            other.reason = 'Общая карточка уже обработана. Обновите предпросмотр.';
+            other.current = row.current;
+          }
+        }
+      } catch (error) {
+        row.reason = error.message;
+      }
+    }
+    photoStatus.textContent = `Заменено: ${replaced}. Совпали: ${unchanged}. Проверьте: ${selected.length - replaced - unchanged}.`;
+  } catch (error) {
+    photoStatus.textContent = `Не удалось проверить источник. ${error.message}`;
+  } finally {
+    photoBusy = false;
+    renderPhotoPreview();
+  }
+});
+
 document.getElementById('saveSettingsBtn').addEventListener('click', () => {
   saveConfig();
   const token = nocoPriceToken.value.trim();
@@ -3791,6 +4159,7 @@ processBtn.addEventListener('click', async () => {
   clearLog();
   processBtn.disabled = true;
   updatePricesBtn.disabled = true;
+  updatePhotosBtn.disabled = true;
   processBtn.textContent = DRY_RUN ? 'Проверяю (тест)...' : 'Обрабатываю...';
   statusEl.textContent = '';
 
@@ -3816,6 +4185,7 @@ processBtn.addEventListener('click', async () => {
     DRY_RUN = false;
     processBtn.disabled = false;
     updatePricesBtn.disabled = false;
+    updatePhotosBtn.disabled = false;
     processBtn.textContent = 'Провести ▶';
   }
 });
