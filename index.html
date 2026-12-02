@@ -753,7 +753,7 @@ function pyRound(x, ndigits) {
 
 // Версия программы — печатается в начале каждого прогона, чтобы по журналу было видно,
 // какая версия файла реально работала (если вкладка не обновлена или файл откатился).
-const APP_VERSION = '01.12.2026-2 (название набора ElPozo)';
+const APP_VERSION = '02.12.2026-1 (возмещения доставки и сверка каталога)';
 
 let PRODUCTS_CACHE = {};
 let ARTICLE_CACHE = {}; // товары по артикулу (для маркетплейс-заказов вроде ОЗОН, где ищем не по названию)
@@ -983,7 +983,7 @@ function namesMatchExactly(reportText, catalogName) {
   // КАЖДЫЙ раз заново — это не ошибка подбора, а чисто текстовый артефакт, который сам поиск
   // уже и так считает одним и тем же товаром. Шум от таких "вечных" срабатываний только прятал
   // бы действительно новые и непроверенные подстановки (как Пармезан ~270гр/~1кг).
-  const norm = s => foldHomoglyphs(joinSizeUnits(s.toLowerCase()))
+  const norm = s => foldHomoglyphs(joinSizeUnits(s.toLowerCase()).replace(/(\d)\s+(мес|mesi)(?![а-яёa-z])/g, '$1$2'))
     .replace(/\[\s*sale\s*\]/gi, '')
     .replace(/[«»"'‘’`„“”]/g, '')
     .replace(/[-–—.,]+\s*$/g, '')
@@ -1867,8 +1867,12 @@ async function fillZeroSalePrices(items, checkedProducts) {
   }
 
   for (const [href, item] of candidates) {
-    const path = href?.match(/\/entity\/product\/[a-f0-9-]+$/i)?.[0];
-    if (!path) continue;
+    const path = href?.match(/\/entity\/product\/[a-f0-9-]+(?=\/?(?:[?#]|$))/i)?.[0];
+    if (!path) {
+      log(`  [ПРЕДУПРЕЖДЕНИЕ] Цена в карточке «${item._name}» не заполнена: нет адреса карточки товара.`);
+      checkedProducts.add(href);
+      continue;
+    }
     if (conflicting.has(href)) {
       log(`  [ПРЕДУПРЕЖДЕНИЕ] Цена в карточке «${item._name}» не заполнена: в заказе указаны разные цены за единицу.`);
       continue;
@@ -1882,6 +1886,7 @@ async function fillZeroSalePrices(items, checkedProducts) {
       const current = salePrices?.[index];
       if (!current?.priceType?.meta?.href) throw new Error('в карточке не определён тип цены продажи');
       if (current.value !== 0) {
+        log(`  [ЦЕНА В КАРТОЧКЕ] «${item._name}»: поле «Цена продажи» уже заполнено.`);
         checkedProducts.add(href);
         continue;
       }
@@ -2437,9 +2442,12 @@ async function processReport(reportTextRaw) {
     const lines = mergeParentheticalContinuations(block.trim().split('\n').map(l => l.trim()).filter(l => l));
     if (!lines.length) continue;
 
-    if (/^0\.\d+$/.test(header) && /^(?:доставка\s+заказа|переоформлена\s+доставка)(?=\s|$)/i.test(lines[0]) &&
-        lines.slice(1).every(line => /^(?:(?:доставка|итого)\s*:|[_—-]+$)/i.test(line))) {
-      const total = lines.find(line => /^итого\s*:/i.test(line));
+    const total = lines.find(line => /^итого\s*:/i.test(line));
+    const deliveryNote = /^(?:доставка\s+заказа|переоформлена\s+доставка)(?=\s|$)/i.test(lines[0]) &&
+      lines.slice(1).every(line => /^(?:(?:доставка|итого)\s*:|[_—-]+$)/i.test(line));
+    const deliveryReimbursement = /^оплата\s+сдэк[а-яё]*(?=\s|$)/i.test(lines[0]) &&
+      /в\s+выручку\s+не\s+считаем/i.test(total || '') && !lines.some(line => /^\d+[.)]\s*\S/.test(line));
+    if (/^0\.\d+$/.test(header) && (deliveryNote || deliveryReimbursement)) {
       deliveryNotes.push({ header, description: lines[0], total });
       log(`  [ДОСТАВКА] [${header}] ${lines[0]}${total ? ` (${total})` : ''}.`);
       continue;
@@ -2865,7 +2873,8 @@ async function processReport(reportTextRaw) {
           if (textPrice !== null) {
             reportPriceMismatch(productData.name, textPrice, productData.price, stats);
             sellPrice = textPrice;
-            if (nameExactMatch && !alreadyDiscounted && PRODUCTS_CACHE[productData.name]?.sale_price === 0) {
+            const salePrice = PRODUCTS_CACHE[productData.name]?.sale_price;
+            if (nameExactMatch && !alreadyDiscounted && (salePrice === 0 || (salePrice == null && productData.price === 0))) {
               catalogPriceCandidate = textPrice;
             }
           }
