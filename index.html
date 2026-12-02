@@ -777,7 +777,7 @@ function pyRound(x, ndigits) {
 
 // Версия программы — печатается в начале каждого прогона, чтобы по журналу было видно,
 // какая версия файла реально работала (если вкладка не обновлена или файл откатился).
-const APP_VERSION = '02.12.2026-4 (локальная загрузка фото NocoDB)';
+const APP_VERSION = '02.12.2026-5 (загрузка фото через Cloudflare)';
 
 let PRODUCTS_CACHE = {};
 let ARTICLE_CACHE = {}; // товары по артикулу (для маркетплейс-заказов вроде ОЗОН, где ищем не по названию)
@@ -3280,12 +3280,7 @@ async function loadNocoRecords(url, token, include, onProgress) {
       throw new Error('NocoDB вернул некорректную ссылку на следующую страницу.');
     }
     visited.add(page.href);
-    const requestUrl = photoRelayAvailable && url.searchParams.get('fields') === 'Name,Photo'
-      ? `/photo-relay/records${page.search}` : page.href;
-    const response = await fetch(requestUrl, { headers: { 'xc-token': token }, redirect: 'error' });
-    if (requestUrl.startsWith('/photo-relay/') && !response.ok && response.headers.get('content-type')?.startsWith('text/plain')) {
-      throw new Error(await response.text());
-    }
+    const response = await fetch(page.href, { headers: { 'xc-token': token }, redirect: 'error' });
     if (!response.ok) throw new Error(`NocoDB вернул ошибку ${response.status}. Проверь доступ токена к таблице Price.`);
     const data = await response.json();
     if (!Array.isArray(data.records)) throw new Error('NocoDB вернул ответ без списка товаров.');
@@ -3538,7 +3533,6 @@ function priceSourceUnchanged(row, fields) {
 
 const MAX_PRODUCT_PHOTOS = 10;
 const MAX_UPLOAD_PHOTO_BYTES = 16 * 1024;
-const photoRelayAvailable = globalThis.location?.origin === 'http://127.0.0.1:18742';
 
 async function photoRequest(request, stage) {
   try {
@@ -3651,28 +3645,36 @@ function imageFileExtension(bytes) {
 
 async function readNocoPhoto(photo) {
   const failures = new Set();
-  for (const url of photo.urls) {
-    try {
-      const response = photoRelayAvailable
-        ? await fetch('/photo-relay/image', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url }), cache: 'no-store', credentials: 'omit' })
-        : await fetch(url, { credentials: 'omit', referrerPolicy: 'no-referrer', cache: 'no-store' });
-      if (!photoRelayAvailable && response.url && !trustedPhotoUrl(response.url, 'noco')) {
-        failures.add('перенаправление за пределы хранилища фото');
-      } else if (response.ok) {
-        const blob = await response.blob();
-        const header = new Uint8Array(await blob.slice(0, 12).arrayBuffer());
-        if (imageFileExtension(header)) return blob;
-        failures.add('ответ не содержит поддерживаемого изображения');
-      } else {
-        failures.add(photoRelayAvailable ? await response.text() : `HTTP ${response.status}`);
+  for (const viaWorker of [false, true]) {
+    for (const url of photo.urls) {
+      try {
+        const response = viaWorker
+          ? await fetch(apiUrl('/photo-relay/image'), {
+            method: 'POST', headers: msHeaders(), body: JSON.stringify({ url }), cache: 'no-store', credentials: 'omit', redirect: 'error',
+          })
+          : await fetch(url, { credentials: 'omit', referrerPolicy: 'no-referrer', cache: 'no-store' });
+        if (viaWorker && response.headers.get('x-photo-relay') !== '1') {
+          failures.add('маршрут загрузки фото в Cloudflare Worker не подключён');
+          break;
+        }
+        if (!viaWorker && response.url && !trustedPhotoUrl(response.url, 'noco')) {
+          failures.add('перенаправление за пределы хранилища фото');
+        } else if (!response.ok) {
+          failures.add(viaWorker ? await response.text() : `HTTP ${response.status}`);
+        } else {
+          const blob = await response.blob();
+          const header = new Uint8Array(await blob.slice(0, 12).arrayBuffer());
+          if (imageFileExtension(header)) return blob;
+          failures.add('ответ не содержит поддерживаемого изображения');
+        }
+      } catch (error) {
+        failures.add(viaWorker ? 'нет ответа от Cloudflare Worker' :
+          error.name === 'TypeError' ? 'сеть или ограничение доступа из браузера' : 'ошибка чтения');
+        if (viaWorker) break;
       }
-    } catch (error) {
-      failures.add(error.name === 'TypeError' ? 'сеть или ограничение доступа из браузера' : 'ошибка чтения');
     }
   }
-  const localHint = !photoRelayAvailable && failures.has('сеть или ограничение доступа из браузера')
-    ? ' Откройте программу через «Обновление фото.cmd».' : '';
-  throw new Error(`Не удалось скачать фото «${photo.title}» из NocoDB (${[...failures].join(', ') || 'нет ссылки'}).${localHint}`);
+  throw new Error(`Не удалось скачать фото «${photo.title}» из NocoDB (${[...failures].join(', ') || 'нет ссылки'}).`);
 }
 
 async function compressCatalogPhoto(blob) {
