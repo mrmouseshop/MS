@@ -255,6 +255,7 @@
   <dialog id="photoDialog" class="catalog-dialog" aria-labelledby="photoDialogTitle">
     <h2 id="photoDialogTitle">Обновить фото из NocoDB</h2>
     <p class="hint">В выбранных карточках все старые фото будут заменены снимками из поля Photo. Пустые поля пропускаются.</p>
+    <p class="hint">В МойСклад загружаются JPEG до 16 КиБ на снимок. Исходники остаются в NocoDB.</p>
     <div class="toolbar">
       <button id="previewPhotosBtn" class="secondary">Показать предпросмотр</button>
       <button id="selectPhotosBtn" class="secondary" disabled>Выбрать однозначные совпадения</button>
@@ -776,7 +777,7 @@ function pyRound(x, ndigits) {
 
 // Версия программы — печатается в начале каждого прогона, чтобы по журналу было видно,
 // какая версия файла реально работала (если вкладка не обновлена или файл откатился).
-const APP_VERSION = '02.12.2026-2 (обновление фотографий из NocoDB)';
+const APP_VERSION = '02.12.2026-3 (сжатие фото для МойСклада)';
 
 let PRODUCTS_CACHE = {};
 let ARTICLE_CACHE = {}; // товары по артикулу (для маркетплейс-заказов вроде ОЗОН, где ищем не по названию)
@@ -3531,11 +3532,23 @@ function priceSourceUnchanged(row, fields) {
 /* ===================== ФОТО ИЗ NOCODB ===================== */
 
 const MAX_PRODUCT_PHOTOS = 10;
+const MAX_UPLOAD_PHOTO_BYTES = 16 * 1024;
+
+async function photoRequest(request, stage) {
+  try {
+    return await request;
+  } catch (error) {
+    if (error.name === 'TypeError') {
+      throw new Error(`${stage}: браузер не смог получить ответ. Возможны сбой сети или ограничение доступа из браузера.`);
+    }
+    throw error;
+  }
+}
 
 function loadNocoPhotoRecords(token) {
   const url = new URL(NOCO_PRICE_RECORDS);
   url.searchParams.set('fields', 'Name,Photo');
-  return loadNocoRecords(url, token, record => Boolean(record.fields));
+  return photoRequest(loadNocoRecords(url, token, record => Boolean(record.fields)), 'Чтение таблицы NocoDB');
 }
 
 function trustedPhotoUrl(value, source) {
@@ -3559,11 +3572,12 @@ function nocoPhotoSet(value) {
   if (value == null) return [];
   if (!Array.isArray(value)) return null;
   return value.map(file => {
-    const urls = [file?.signedUrl, file?.signedPath, file?.url, file?.path];
-    const url = urls.map(value => trustedPhotoUrl(value, 'noco')).find(Boolean) || '';
+    const rawUrls = [file?.signedUrl, file?.signedPath, file?.url, file?.path];
+    const urls = [...new Set(rawUrls.map(value => trustedPhotoUrl(value, 'noco')).filter(Boolean))];
+    const url = urls[0] || '';
     const identity = file?.path || file?.url || (url && new URL(url).pathname);
     const title = file?.title || file?.name || 'Фото';
-    return { url, title, signature: [file?.id, identity, title, file?.size, file?.mimetype] };
+    return { url, urls, title, signature: [file?.id, identity, title, file?.size, file?.mimetype] };
   });
 }
 
@@ -3573,7 +3587,7 @@ function productPhotoList(images) {
 }
 
 async function loadProductPhotos(path) {
-  const response = await msFetch(apiUrl(`${path}/images`), { headers: msHeaders() });
+  const response = await photoRequest(msFetch(apiUrl(`${path}/images`), { headers: msHeaders() }), 'Чтение текущих фото МойСклада');
   if (!response.ok) throw new Error(`Не удалось прочитать текущие фото (${response.status}).`);
   const images = productPhotoList(await response.json());
   if (!images) throw new Error('МойСклад вернул неполный список фотографий.');
@@ -3625,15 +3639,65 @@ function imageFileExtension(bytes) {
   return '';
 }
 
+async function readNocoPhoto(photo) {
+  const failures = new Set();
+  for (const url of photo.urls) {
+    try {
+      const response = await fetch(url, { credentials: 'omit', referrerPolicy: 'no-referrer', cache: 'no-store' });
+      if (response.url && !trustedPhotoUrl(response.url, 'noco')) {
+        failures.add('перенаправление за пределы хранилища фото');
+      } else if (response.ok) {
+        const blob = await response.blob();
+        const header = new Uint8Array(await blob.slice(0, 12).arrayBuffer());
+        if (imageFileExtension(header)) return blob;
+        failures.add('ответ не содержит поддерживаемого изображения');
+      } else {
+        failures.add(`HTTP ${response.status}`);
+      }
+    } catch (error) {
+      failures.add(error.name === 'TypeError' ? 'сеть или ограничение доступа из браузера' : 'ошибка чтения');
+    }
+  }
+  throw new Error(`Не удалось скачать фото «${photo.title}» из NocoDB (${[...failures].join(', ') || 'нет ссылки'}).`);
+}
+
+async function compressCatalogPhoto(blob) {
+  const bitmap = await createImageBitmap(blob);
+  try {
+    const canvas = document.createElement('canvas');
+    const context = canvas.getContext('2d', { alpha: false });
+    if (!context) throw new Error('В браузере недоступна обработка изображений.');
+    const originalEdge = Math.max(bitmap.width, bitmap.height);
+    for (let edge = Math.min(384, originalEdge); ; edge = Math.max(64, Math.floor(edge * 0.75))) {
+      const scale = edge / originalEdge;
+      canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+      canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+      context.fillStyle = '#fff';
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      context.imageSmoothingQuality = 'high';
+      context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+      for (const quality of [0.58, 0.43, 0.30, 0.20]) {
+        const jpeg = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', quality));
+        if (jpeg?.type === 'image/jpeg' && jpeg.size > 0 && jpeg.size <= MAX_UPLOAD_PHOTO_BYTES) return jpeg;
+      }
+      if (edge <= 64) break;
+    }
+    throw new Error('Не удалось сжать снимок до 16 КиБ.');
+  } finally {
+    bitmap.close();
+  }
+}
+
 async function downloadNocoPhotos(photos) {
   const images = [];
+  let bytes = 0;
   for (const photo of photos) {
-    const response = await fetch(photo.url, { credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error' });
-    if (!response.ok) throw new Error(`NocoDB не отдал файл «${photo.title}» (${response.status}).`);
-    const blob = await response.blob();
+    const original = await readNocoPhoto(photo);
+    const blob = await compressCatalogPhoto(original).catch(error => {
+      throw new Error(`Сжатие фото «${photo.title}»: ${error.message}`);
+    });
+    bytes += blob.size;
     const buffer = await blob.arrayBuffer();
-    const extension = imageFileExtension(new Uint8Array(buffer, 0, Math.min(buffer.byteLength, 12)));
-    if (!extension) throw new Error(`«${photo.title}» имеет неподдерживаемый формат изображения.`);
     const hash = await crypto.subtle.digest('SHA-256', buffer);
     const fingerprint = Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('');
     const content = await new Promise((resolve, reject) => {
@@ -3642,16 +3706,16 @@ async function downloadNocoPhotos(photos) {
       reader.onerror = () => reject(new Error(`Не удалось прочитать «${photo.title}».`));
       reader.readAsDataURL(blob);
     });
-    images.push({ filename: `noco-${fingerprint}-${images.length + 1}.${extension}`, content });
+    images.push({ filename: `noco-${fingerprint}-${images.length + 1}.jpg`, content });
   }
-  return images;
+  return { images, bytes };
 }
 
 async function replaceProductPhotos(row, photos) {
-  const images = await downloadNocoPhotos(photos);
+  const { images, bytes } = await downloadNocoPhotos(photos);
   if (!images.length) throw new Error('В источнике нет фотографий.');
   const url = apiUrl(row.path);
-  const response = await msFetch(`${url}?expand=images`, { headers: msHeaders() });
+  const response = await photoRequest(msFetch(`${url}?expand=images`, { headers: msHeaders() }), 'Проверка карточки МойСклада');
   if (!response.ok) throw new Error(`Не удалось проверить карточку (${response.status}).`);
   const product = await response.json();
   const current = productPhotoList(product.images) ?? await loadProductPhotos(row.path);
@@ -3661,12 +3725,12 @@ async function replaceProductPhotos(row, photos) {
   if (images.length === current.length && images.every((image, index) => image.filename === current[index].filename)) {
     return { status: 'Фото совпадают', current };
   }
-  const updated = await msFetch(url, { method: 'PUT', headers: msHeaders(), body: JSON.stringify({ images }) });
+  const updated = await photoRequest(msFetch(url, { method: 'PUT', headers: msHeaders(), body: JSON.stringify({ images }) }), 'Замена фото в МойСкладе');
   if (!updated.ok) throw new Error(`МойСклад отклонил замену фото (${updated.status}).`);
   try {
     const saved = await loadProductPhotos(row.path);
     const names = new Set(saved.map(image => image.filename));
-    if (saved.length === images.length && images.every(image => names.has(image.filename))) return { status: 'Фото заменены', current: saved };
+    if (saved.length === images.length && images.every(image => names.has(image.filename))) return { status: 'Фото заменены', current: saved, bytes };
   } catch {
     // Успешная запись и недоступное чтение требуют отдельного статуса.
   }
@@ -4027,7 +4091,8 @@ previewPhotosBtn.addEventListener('click', async () => {
   photoStatus.textContent = 'Загружаю карточки и фотографии…';
   try {
     const [records, products] = await Promise.all([
-      loadNocoPhotoRecords(nocoPriceToken.value.trim()), loadMoySkladProducts(null, 'images'),
+      loadNocoPhotoRecords(nocoPriceToken.value.trim()),
+      photoRequest(loadMoySkladProducts(null, 'images'), 'Чтение каталога МойСклада'),
     ]);
     const { rows, empty } = buildPhotoPreview(records, products);
     const fetched = new Map();
@@ -4060,6 +4125,7 @@ applyPhotosBtn.addEventListener('click', async () => {
   renderPhotoControls();
   let replaced = 0;
   let unchanged = 0;
+  let uploadedBytes = 0;
   photoStatus.textContent = 'Проверяю, что снимки в NocoDB не изменились…';
   try {
     const fresh = new Map((await loadNocoPhotoRecords(nocoPriceToken.value.trim())).map(record => [record.id, record.fields]));
@@ -4077,7 +4143,11 @@ applyPhotosBtn.addEventListener('click', async () => {
         const result = await replaceProductPhotos(row, photos);
         row.reason = result.status;
         row.current = result.current;
-        if (result.status === 'Фото заменены') replaced++;
+        if (result.status === 'Фото заменены') {
+          replaced++;
+          uploadedBytes += result.bytes;
+          row.reason += ` · ${(result.bytes / 1024).toFixed(1)} КиБ`;
+        }
         if (result.status === 'Фото совпадают') unchanged++;
         for (const other of photoPreview) {
           if (other !== row && other.path === row.path && !other.reason) {
@@ -4089,7 +4159,7 @@ applyPhotosBtn.addEventListener('click', async () => {
         row.reason = error.message;
       }
     }
-    photoStatus.textContent = `Заменено: ${replaced}. Совпали: ${unchanged}. Проверьте: ${selected.length - replaced - unchanged}.`;
+    photoStatus.textContent = `Заменено: ${replaced}. Фото в заменённых карточках: ${(uploadedBytes / 1024).toFixed(1)} КиБ. Совпали: ${unchanged}. Проверьте: ${selected.length - replaced - unchanged}.`;
   } catch (error) {
     photoStatus.textContent = `Не удалось проверить источник. ${error.message}`;
   } finally {
