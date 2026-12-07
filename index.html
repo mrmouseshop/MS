@@ -777,7 +777,7 @@ function pyRound(x, ndigits) {
 
 // Версия программы — печатается в начале каждого прогона, чтобы по журналу было видно,
 // какая версия файла реально работала (если вкладка не обновлена или файл откатился).
-const APP_VERSION = '06.12.2026-1 (товары в пакетах в отгрузках)';
+const APP_VERSION = '07.12.2026-1 (уточнение цены за штуку)';
 
 let PRODUCTS_CACHE = {};
 let ARTICLE_CACHE = {}; // товары по артикулу (для маркетплейс-заказов вроде ОЗОН, где ищем не по названию)
@@ -1109,6 +1109,9 @@ function findProductMeta(pRaw, weight, catalog = PRODUCTS_CACHE) {
   // бренду, но другой по вкусу/виду товар.
   const queryWords = [...new Set(query.split(/[^а-яa-z0-9]/).filter(w => w.length >= 3))];
   const queryWordsFolded = queryWords.map(foldHomoglyphs);
+  const foldedQuery = foldHomoglyphs(query);
+  const snowdoniaVariant = /snowdonia/.test(foldedQuery) &&
+    [/red\s+storm/, /[bв]eechwood/].find(variant => variant.test(foldedQuery));
 
   // Собираем ЛУЧШЕГО кандидата по всему каталогу, а не возвращаем первого попавшегося
   // (см. ниже про precision) — раньше первое совпадение, прошедшее порог, сразу
@@ -1122,6 +1125,7 @@ function findProductMeta(pRaw, weight, catalog = PRODUCTS_CACHE) {
     const nameLower = joinSizeUnits(fullName.toLowerCase());
     if (portion && granDucaPortion(nameLower) !== portion) continue;
     const nameLowerFolded = foldHomoglyphs(nameLower);
+    if (snowdoniaVariant && !snowdoniaVariant.test(nameLowerFolded)) continue;
     const matches = queryWordsFolded.filter(w => nameLowerFolded.includes(w)).length;
     const isHamon = query.includes('хамон');
     const threshold = isHamon ? 1.0 : 0.67;
@@ -2580,7 +2584,8 @@ async function processReport(reportTextRaw) {
     let lastLineSellItems = [];
     let underItemLine = false;
 
-    for (const line of lines) {
+    for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
+      const line = lines[lineIndex];
       const lineLower = line.toLowerCase();
       const perItemFinalRub = parsePerItemDiscountLine(line);
       if (/^\d+[)\.]\s+/.test(line)) {
@@ -2904,7 +2909,18 @@ async function processReport(reportTextRaw) {
           sellPrice = pyRound((finalTotalRub / (weight || 1)) * 100);
           reportPriceMismatch(productData.name, sellPrice, productData.price, stats);
         } else {
-          const textPrice = extractTextPrice(content);
+          const unitPriceNote = reportUnit === 'шт' && lines[lineIndex + 1]?.match(
+            /^цена\s+за\s+(?:штуку|шт\.?)\s*:\s*(\d{1,3}(?:[ \u00a0\u202f]\d{3})+|\d+)([.,]\d{1,2})?\s*(?:₽|руб\.?|р\.?)?\s*(?:\/\s*шт\.?)?$/i
+          );
+          const unitPriceKop = unitPriceNote
+            ? pyRound(Number(unitPriceNote[1].replace(/\s/g, '') + (unitPriceNote[2] || '').replace(',', '.')) * 100)
+            : null;
+          const hasUnitPrice = Number.isSafeInteger(unitPriceKop) && unitPriceKop > 0;
+          if (hasUnitPrice) {
+            log(`  [ЦЕНА ЗА ШТУКУ] «${productData.name}»: ${(unitPriceKop / 100).toFixed(2)} ₽ по уточнению в отчёте.`);
+            lineIndex++;
+          }
+          const textPrice = hasUnitPrice ? unitPriceKop : extractTextPrice(content);
           if (textPrice !== null) {
             reportPriceMismatch(productData.name, textPrice, productData.price, stats);
             sellPrice = textPrice;
