@@ -777,7 +777,7 @@ function pyRound(x, ndigits) {
 
 // Версия программы — печатается в начале каждого прогона, чтобы по журналу было видно,
 // какая версия файла реально работала (если вкладка не обновлена или файл откатился).
-const APP_VERSION = '07.12.2026-1 (уточнение цены за штуку)';
+const APP_VERSION = '07.12.2026-2 (отдельные списания на магазин)';
 
 let PRODUCTS_CACHE = {};
 let ARTICLE_CACHE = {}; // товары по артикулу (для маркетплейс-заказов вроде ОЗОН, где ищем не по названию)
@@ -850,6 +850,8 @@ const MANUAL_MAP = {
   'салями granstrol с пармезаном dop 150гр': 'Итальянская Салями GranStrol с пармезаном Dop 150 гр',
   'шоколадные конфеты lindt lindor assorted (ассорти) 200г': 'Lindt Lindor Assorted (Шок.конфеты Линдор Ассорти) 200г',
   'печенье mars secret center (марс секрет) 132г': 'Печенье Mars Secret Center (Марс Секрет) 132',
+  'белый шоколад ritter sport haribo pico-balla white 100г': 'Ritter Sport Haribo Pico-Balla White (Белый Шоколад Риттер Спорт Харибо) 100г',
+  'kinder mini friends pinguin (киндер конф. пингвин) 122': 'Kinder Mini Friends Pinguin (Киндер Конф. Пингвин) 122г',
   'basiron baby чили 400гр': 'Basiron мини головки (ассорти)',
   'basiron baby садовые травы (болгарский перец, шнитт-лук и чеснок) 400гр': 'Basiron мини головки (ассорти)',
   'basiron baby кумин 400гр': 'Basiron мини головки (ассорти)',
@@ -1112,6 +1114,12 @@ function findProductMeta(pRaw, weight, catalog = PRODUCTS_CACHE) {
   const foldedQuery = foldHomoglyphs(query);
   const snowdoniaVariant = /snowdonia/.test(foldedQuery) &&
     [/red\s+storm/, /[bв]eechwood/].find(variant => variant.test(foldedQuery));
+  const picoBalla = /pico[\s-]*balla/;
+  const whiteChocolate = /\bwhite\b|бел[а-яё]*\s+шоколад|шоколад\s+бел[а-яё]*/;
+  const milkaSouffle = /alpejskie\s+mleczko|птичье\s+молоко/;
+  const orange = /апельсин|\borange\b/;
+  const isPicoBalla = picoBalla.test(foldedQuery);
+  const isMilkaSouffle = foldedQuery.includes('milka') && milkaSouffle.test(query);
 
   // Собираем ЛУЧШЕГО кандидата по всему каталогу, а не возвращаем первого попавшегося
   // (см. ниже про precision) — раньше первое совпадение, прошедшее порог, сразу
@@ -1126,6 +1134,8 @@ function findProductMeta(pRaw, weight, catalog = PRODUCTS_CACHE) {
     if (portion && granDucaPortion(nameLower) !== portion) continue;
     const nameLowerFolded = foldHomoglyphs(nameLower);
     if (snowdoniaVariant && !snowdoniaVariant.test(nameLowerFolded)) continue;
+    if (isPicoBalla && (!picoBalla.test(nameLowerFolded) || whiteChocolate.test(query) !== whiteChocolate.test(nameLower))) continue;
+    if (isMilkaSouffle && orange.test(query) !== orange.test(nameLower)) continue;
     const matches = queryWordsFolded.filter(w => nameLowerFolded.includes(w)).length;
     const isHamon = query.includes('хамон');
     const threshold = isHamon ? 1.0 : 0.67;
@@ -2465,13 +2475,14 @@ async function processReport(reportTextRaw) {
   // (см. итоговый вывод перед 'Готово.'), чтобы не листать весь длинный журнал в поисках
   // несостыковок/непроведённых платежей вручную.
   const stats = { mismatchKop: 0, mismatchOrders: 0, createdPayments: 0, missingPayments: 0, lossDocs: 0, priceCheckCount: 0, priceCheckDiffKop: 0, skippedEmptyOrders: [], nameMismatches: [], ozonAmountDifferences: [] };
+  const skippedStoreLosses = [];
   const deliveryNotes = [];
   const refundNotes = [];
   const checkedCatalogPrices = new Set();
   CP_PHONE_CONFLICTS = [];
 
   for (const [header, block] of orders) {
-    const lines = mergeParentheticalContinuations(block.trim().split('\n').map(l => l.trim()).filter(l => l));
+    const lines = mergeParentheticalContinuations(block.trim().split('\n').map(l => l.replace(/\u2060/g, '').trim()).filter(Boolean));
     if (!lines.length) continue;
 
     const total = lines.find(line => /^итого\s*:/i.test(line));
@@ -2564,6 +2575,8 @@ async function processReport(reportTextRaw) {
       }
     }
 
+    const storeLoss = /^списание\s+на\s+магаз(?:ин)?[.!]?$/i.test(name);
+    const unverifiedLossItems = [];
     let itemsSell = [];
     const missingSaleItems = [];
     const reportUnits = new Map();
@@ -2771,8 +2784,8 @@ async function processReport(reportTextRaw) {
         continue;
       }
 
-      if (['аккумулятор', 'термопакет', 'доставк', 'комиссия', 'купон', 'отправка'].some(x => lineLower.includes(x)) ||
-          /^пакет(?=$|[\s—–-])/i.test(content)) continue;
+      if (!storeLoss && (['аккумулятор', 'термопакет', 'доставк', 'комиссия', 'купон', 'отправка'].some(x => lineLower.includes(x)) ||
+          /^пакет(?=$|[\s—–-])/i.test(content))) continue;
 
       // Иногда строка-пометка о подарке пишется БЕЗ названия конкретного товара — просто
       // общая фраза вида "Подарок к заказу 🎁" или "Презент к заказу 🎁" (менеджер не
@@ -2796,7 +2809,7 @@ async function processReport(reportTextRaw) {
       const giftNoteOnlyRegex = /^(?:сырныйпрезент|подарок|подароккзаказу|презент|презенткзаказу)(?:назаказ)?(?:от[а-я]*)?$/;
       if (giftNoteOnlyRegex.test(justLetters)) continue;
 
-      const isGift = /🎁|подарок|презент/.test(lineLower) || /[-–—=]\s*0\s*(?:₽|руб)?\s*$/.test(lineLower);
+      const isGift = storeLoss || /🎁|подарок|презент/.test(lineLower) || /[-–—=]\s*0\s*(?:₽|руб)?\s*$/.test(lineLower);
 
       // "Презент к заказу"/"презент" — синоним "подарок к заказу"/"подарок" (см. комментарий
       // у justLetters выше), но раньше только "подарок..." вычищался из названия перед поиском
@@ -2812,7 +2825,10 @@ async function processReport(reportTextRaw) {
       pRaw = pRaw.replace(/(подарок к заказу|презент к заказу|подарок|презент|сырный презент|🎁|\(?не режем\)?)/gi, '').trim();
       pRaw = pRaw.replace(/[-–—]\s*$/, '').trim();
 
-      if (!pRaw) continue;
+      if (!pRaw) {
+        if (storeLoss) unverifiedLossItems.push(`«${line}» — не удалось прочитать название`);
+        continue;
+      }
 
       // Иногда сама строка позиции заканчивается ГОТОВЫМ итогом с уже применённой личной
       // скидкой на ЭТУ позицию — например "(4.14) * 295₽/100гр = 12213 ₽ [одним куском] -
@@ -2840,6 +2856,7 @@ async function processReport(reportTextRaw) {
         const bundleTotalPrice = extractTextPrice(content);
         if (bundleTotalPrice === null) {
           log(`  [!!!] ВНИМАНИЕ: Набор '${pRaw}' — не нашёл цену набора в строке, разделить между компонентами не могу!`);
+          if (storeLoss) unverifiedLossItems.push(`«${pRaw}» — не удалось разобрать состав набора`);
           if (!isGift) missingSaleItems.push(pRaw);
           continue;
         }
@@ -2854,11 +2871,17 @@ async function processReport(reportTextRaw) {
           const compData = findProductMeta(compName, weight);
           if (!compData) {
             log(`  [!!!] ВНИМАНИЕ: Компонент набора '${compName}' (из состава '${pRaw}') не найден в МоемСкладе!`);
+            if (storeLoss) unverifiedLossItems.push(`«${compName}» — карточка компонента не найдена`);
             bundleOk = false;
             return;
           }
           const shareKop = idx === n - 1 ? (bundleTotalPrice - baseShareKop * (n - 1)) : baseShareKop;
           const compExact = compData.viaManualMap || namesMatchExactly(compName, compData.name);
+          if (storeLoss && !compExact) {
+            unverifiedLossItems.push(`«${compName}» — найдено только похожее «${compData.name}»`);
+            bundleOk = false;
+            return;
+          }
           const target = isGift
             ? { quantity: weight, assortment: { meta: compData.meta }, price: compData.buy_price, _name: compData.name }
             : { quantity: weight, assortment: { meta: compData.meta }, price: shareKop, _name: compData.name, _catalog_price: compData.price, _buy_price: compData.buy_price, _alreadyDiscounted: alreadyDiscounted };
@@ -2889,10 +2912,15 @@ async function processReport(reportTextRaw) {
         log(`  [!!!] ВНИМАНИЕ: Товар '${pRaw}' не найден!`);
         if (!stats.notFound) stats.notFound = [];
         stats.notFound.push({ header, what: `'${pRaw}'` });
+        if (storeLoss) unverifiedLossItems.push(`«${pRaw}» — карточка не найдена`);
         if (!isGift) missingSaleItems.push(pRaw);
         continue;
       }
       const nameExactMatch = productData.viaManualMap || namesMatchExactly(pRaw, productData.name);
+      if (storeLoss && !nameExactMatch) {
+        unverifiedLossItems.push(`«${pRaw}» — найдено только похожее «${productData.name}»`);
+        continue;
+      }
       if (!nameExactMatch) stats.nameMismatches.push({ reportName: pRaw, catalogName: productData.name });
 
       if (isGift) {
@@ -2940,7 +2968,7 @@ async function processReport(reportTextRaw) {
     }
 
     // --- УМНОЕ СПАСЕНИЕ ---
-    if (!itemsSell.length && !itemsLoss.length && !missingSaleItems.length) {
+    if (!storeLoss && !itemsSell.length && !itemsLoss.length && !missingSaleItems.length) {
       for (const line of lines.slice(1)) {
         const lineLower = line.toLowerCase();
         if (percentOnlyLineRegex.test(line.trim())) continue;
@@ -2967,6 +2995,13 @@ async function processReport(reportTextRaw) {
     const unitErrors = [...itemsSell, ...itemsLoss].map(item =>
       shipmentUnitError(item._name, PRODUCTS_CACHE[item._name]?.unit, reportUnits.get(item) || 'шт', item.quantity)
     ).filter(Boolean);
+    if (storeLoss && (unverifiedLossItems.length || unitErrors.length || !itemsLoss.length)) {
+      const issues = [...unverifiedLossItems, ...unitErrors];
+      const reason = issues.length ? issues.join('; ') : 'в отчёте нет позиций для списания';
+      log(`  [ПРОПУСК] Списание на магазин [${header}] не создано. ${reason}.`);
+      skippedStoreLosses.push({ header, reason });
+      continue;
+    }
     if (unitErrors.length) {
       const reason = 'Проверьте единицы измерения: ' + unitErrors.join('; ');
       log(`  [ПРОПУСК] Заказ [${header}]. ${reason}. Отгрузка, платёж и списание не созданы.`);
@@ -3040,7 +3075,9 @@ async function processReport(reportTextRaw) {
 
     // --- ОТГРУЗКА ---
     let existingDemand;
-    if (missingSaleItems.length) {
+    if (storeLoss) {
+      log(`  [СПИСАНИЕ НА МАГАЗИН] Собрано позиций: ${itemsLoss.length}.`);
+    } else if (missingSaleItems.length) {
       const reason = `не удалось собрать все позиции: ${missingSaleItems.join(', ')}`;
       log(`  [ПРОПУСК] Заказ [${header}] (${name}): ${reason}. Отгрузка и платёж не созданы.`);
       stats.skippedEmptyOrders.push({ header, reason });
@@ -3259,6 +3296,10 @@ async function processReport(reportTextRaw) {
     }
   } else {
     log(`  [OK] "Недозаказов"/ДОПЛАТ без распознанного товара за этот запуск не обнаружено.`);
+  }
+  if (skippedStoreLosses.length) {
+    log(`  ❗ СПИСАНИЯ НА МАГАЗИН ТРЕБУЮТ ПРОВЕРКИ: ${skippedStoreLosses.length}`);
+    for (const { header, reason } of skippedStoreLosses) log(`    - [${header}]: ${reason}`);
   }
   if (stats.notFound && stats.notFound.length) {
     log(`  ❗ ТОВАР НЕ НАЙДЕН (сводно): ${stats.notFound.length} позици(й) — в МоемСкладе не найдено, проверьте:`);
