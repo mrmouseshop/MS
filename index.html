@@ -777,7 +777,7 @@ function pyRound(x, ndigits) {
 
 // Версия программы — печатается в начале каждого прогона, чтобы по журналу было видно,
 // какая версия файла реально работала (если вкладка не обновлена или файл откатился).
-const APP_VERSION = '09.12.2026-1 (точный подбор Snowdonia Bouncing Berry)';
+const APP_VERSION = '09.12.2026-2 (приоритет телефона контрагента)';
 
 let PRODUCTS_CACHE = {};
 let ARTICLE_CACHE = {}; // товары по артикулу (для маркетплейс-заказов вроде ОЗОН, где ищем не по названию)
@@ -1553,14 +1553,18 @@ async function getOrCreateCounterparty(name, phone) {
   if (resp.ok) {
     const data = await resp.json();
     const nameKey = normCpName(name);
-    const sameName = (data.rows || []).filter(row => counterpartyNameParts(row.name).includes(nameKey));
-    const samePhone = phoneKey && sameName.find(row => counterpartyPhoneKeys(row.phone).includes(phoneKey));
-    conflict = phoneKey && !samePhone && sameName.find(row => counterpartyPhoneKeys(row.phone).length);
-    const match = samePhone || (!conflict && sameName[0]);
+    const sameName = (data.rows || []).filter(row =>
+      normCpName(row.name) === nameKey || counterpartyNameParts(row.name).includes(nameKey)
+    );
+    // При известном телефоне одно имя не подтверждает, что это та же карточка.
+    const match = phoneKey
+      ? sameName.find(row => counterpartyPhoneKeys(row.phone).includes(phoneKey))
+      : sameName[0];
     if (match) {
-      log(`  [Контрагент] Найден по точному ИМЕНИ: ${match.name}`);
+      log(`  [Контрагент] Найден по ${phoneKey ? 'ТЕЛЕФОНУ' : 'точному ИМЕНИ'}: ${match.name}`);
       return match.id;
     }
+    if (phoneKey) conflict = sameName.find(row => counterpartyPhoneKeys(row.phone).length) || sameName[0];
   }
 
   let id;
@@ -1577,7 +1581,11 @@ async function getOrCreateCounterparty(name, phone) {
     const data = await created.json();
     id = data.id;
   }
-  const reason = conflict ? ` — у одноимённой карточки «${conflict.name}» другой телефон (${conflict.phone})` : '';
+  let reason = '';
+  if (conflict) {
+    const previousPhone = counterpartyPhoneKeys(conflict.phone).length ? `другой телефон (${conflict.phone})` : 'нет номера для сверки';
+    reason = ` — у одноимённой карточки «${conflict.name}» ${previousPhone}`;
+  }
   log(`  [Контрагент] СОЗДАН НОВЫЙ${drSuffix()}: ${name} (Телефон: ${phone})${reason}`);
   if (conflict) CP_PHONE_CONFLICTS.push({ name, reportPhone: phone, cpName: conflict.name, cpPhone: conflict.phone });
   return id;
@@ -3252,7 +3260,7 @@ async function processReport(reportTextRaw) {
   if (CP_PHONE_CONFLICTS.length) {
     log(`  Новые одноимённые контрагенты ${DRY_RUN ? 'в тестовом прогоне' : 'созданы'}: ${CP_PHONE_CONFLICTS.length}.`);
     for (const { name, reportPhone, cpName, cpPhone } of CP_PHONE_CONFLICTS) {
-      log(`    - [${name}]: телефон новой карточки ${reportPhone}, в существующей карточке «${cpName}» — ${cpPhone}`);
+      log(`    - [${name}]: телефон новой карточки ${reportPhone}, в существующей карточке «${cpName}» — ${cpPhone || 'телефон не указан'}`);
     }
   }
   if (stats.mismatchOrders > 0) {
