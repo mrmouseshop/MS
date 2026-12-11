@@ -777,7 +777,7 @@ function pyRound(x, ndigits) {
 
 // Версия программы — печатается в начале каждого прогона, чтобы по журналу было видно,
 // какая версия файла реально работала (если вкладка не обновлена или файл откатился).
-const APP_VERSION = '09.12.2026-2 (приоритет телефона контрагента)';
+const APP_VERSION = '11.12.2026-1 (перенос остатка на следующий заказ)';
 
 let PRODUCTS_CACHE = {};
 let ARTICLE_CACHE = {}; // товары по артикулу (для маркетплейс-заказов вроде ОЗОН, где ищем не по названию)
@@ -1716,7 +1716,14 @@ function extractReportTotalKopecks(blockText) {
     // отрицательным. Если "Итого" равно тому, что дал клиент, — вычитаем сдачу; если оно уже
     // записано за вычетом сдачи (1850 = 2000 − 150) — не вычитаем ничего.
     const gaveChangeRegex = /^\(\s*(\d+(?:[.,]\d+)?)\s*(?:р(?:уб[а-яё]*)?|₽)?\.?\s*сдач[а-яё]*\s*(\d+(?:[.,]\d+)?)\s*(?:р(?:уб[а-яё]*)?|₽)?\.?(?:\s+\S+)*\s*\)$/i;
+    // В примечании «15000, сдача 1500 нал, 82р должны к след заказу» сдача уже учтена в «Итого».
+    const carryoverNoteRegex = /(?:^|[,;]\s+)\s*(\d+(?:[.,]\d+)?)\s*(?:р(?:уб[а-яё]*)?|₽)\.?\s+должны\s+к\s+след[а-яё]*\.?\s+заказ[а-яё]*\s*\.?\s*(?=[,;]|$)/i;
     for (const group of (tailRaw.match(/\([^)]*\)/g) || [])) {
+      const carryoverNote = group.slice(1, -1).match(carryoverNoteRegex);
+      if (carryoverNote) {
+        carryoverRub += Number(carryoverNote[1].replace(',', '.'));
+        continue;
+      }
       const gc = group.match(gaveChangeRegex);
       if (gc) {
         const gave = parseFloat(gc[1].replace(',', '.'));
