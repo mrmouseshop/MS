@@ -777,7 +777,7 @@ function pyRound(x, ndigits) {
 
 // Версия программы — печатается в начале каждого прогона, чтобы по журналу было видно,
 // какая версия файла реально работала (если вкладка не обновлена или файл откатился).
-const APP_VERSION = '11.12.2026-1 (перенос остатка на следующий заказ)';
+const APP_VERSION = '12.12.2026-2 (возвраты переплаты в журнале)';
 
 let PRODUCTS_CACHE = {};
 let ARTICLE_CACHE = {}; // товары по артикулу (для маркетплейс-заказов вроде ОЗОН, где ищем не по названию)
@@ -2518,18 +2518,22 @@ async function processReport(reportTextRaw) {
     const lines = mergeParentheticalContinuations(block.trim().split('\n').map(l => l.replace(/\u2060/g, '').trim()).filter(Boolean));
     if (!lines.length) continue;
 
-    const total = lines.find(line => /^итого\s*:/i.test(line));
-    if (/^0\.\d+$/.test(header) && /^отмена\s+возврат\s+заказа?\s+№?\s*\d+\s+от\s+\d{1,2}\.\d{2}(?=\s|\.|$)/i.test(lines[0]) &&
-        /^итого\s*:\s*[-−]\s*\d/i.test(total || '') && !lines.some(line => /^\d+[.)]\s*\S/.test(line))) {
+    const total = lines.find(line => /^итого(?=\s|:|$)/i.test(line));
+    const supplementalEntry = /^0\.\d+$/.test(header);
+    // У возврата переплаты список товаров объясняет сумму (например, позиции «не доложили»).
+    const overpaymentRefund = /^возврат\s+переплаты(?=\s|[.:,–—-]|$)/i.test(lines[0]);
+    const cancellationRefund = /^отмена\s+возврат\s+заказа?\s+№?\s*\d+\s+от\s+\d{1,2}\.\d{2}(?=\s|\.|$)/i.test(lines[0]) &&
+      /^итого\s*:?\s*[-−]\s*\d/i.test(total || '') && !lines.some(line => /^\d+[.)]\s*\S/.test(line));
+    if (supplementalEntry && (overpaymentRefund || cancellationRefund)) {
       refundNotes.push({ header, description: lines[0], total });
-      log(`  [ВОЗВРАТ] [${header}] ${lines[0]} · ${total}. Запись из отчёта.`);
+      log(`  [ВОЗВРАТ] [${header}] ${lines[0]}${total ? ` · ${total}` : ''}. Запись из отчёта.`);
       continue;
     }
     const deliveryNote = /^(?:доставка\s+заказа|переоформлена\s+доставка)(?=\s|$)/i.test(lines[0]) &&
       lines.slice(1).every(line => /^(?:(?:доставка|итого)\s*:|[_—-]+$)/i.test(line));
     const deliveryReimbursement = /^оплата\s+сдэк[а-яё]*(?=\s|$)/i.test(lines[0]) &&
       /в\s+выручку\s+не\s+считаем/i.test(total || '') && !lines.some(line => /^\d+[.)]\s*\S/.test(line));
-    if (/^0\.\d+$/.test(header) && (deliveryNote || deliveryReimbursement)) {
+    if (supplementalEntry && (deliveryNote || deliveryReimbursement)) {
       deliveryNotes.push({ header, description: lines[0], total });
       log(`  [ДОСТАВКА] [${header}] ${lines[0]}${total ? ` (${total})` : ''}.`);
       continue;
@@ -2754,7 +2758,12 @@ async function processReport(reportTextRaw) {
       // (например "Бебибел 8шт — 3 шт🎁": "8шт" — часть названия, тире перед ним нет;
       // настоящее количество на списание — "3 шт" ПОСЛЕ тире).
       const dashShtMatch = content.match(/[-–—]\s*(\d+(?:[.,]\d+)?)\s*шт(?![а-яёА-ЯЁa-zA-Z])/i);
-      if (weightRateMatch) {
+      // «Олд Амстердам (козий) — 🎁 · 50гр»: после 🎁 указан вес подарка.
+      const giftWeightMatch = content.match(/🎁[\s·:–—-]*(\d+(?:[.,]\d+)?)\s*(кг|гр?)\.?\s*$/i);
+      if (giftWeightMatch) {
+        const quantity = Number(giftWeightMatch[1].replace(',', '.'));
+        weight = giftWeightMatch[2].toLowerCase() === 'кг' ? quantity : quantity / 1000;
+      } else if (weightRateMatch) {
         weight = parseFloat(weightRateMatch[1].replace(',', '.'));
       } else if (bracketWeights) {
         weight = pyRound(bracketWeights.reduce((sum, w) => sum + Number(w.replace(',', '.')), 0), 3);
@@ -2795,10 +2804,11 @@ async function processReport(reportTextRaw) {
       // "5500₽" ПОСЛЕ знака умножения, и в название товара (pRaw) ошибочно попадал хвост
       // "(3) *" — findProductMeta искал несуществующий товар с таким хвостом в названии.
       const splitRegex = /\s[-–—]\s*\d|\(\s*\d+[.,]\d+|\(\s*\d+\s*\)\s*[*×]|\s\d+\s*[*×]\s*\d+(?:₽|руб)?|\s\d+\s*(?:₽|руб)/;
-      let pRaw = content.split(splitRegex)[0].trim();
+      const itemText = giftWeightMatch ? content.slice(0, giftWeightMatch.index) : content;
+      let pRaw = itemText.split(splitRegex)[0].trim();
 
       const massRate = /\/\s*(?:100\s*г|кг)/i.test(content);
-      const measured = weightRateMatch || bracketWeights || bracketIntWeightMatch;
+      const measured = giftWeightMatch || weightRateMatch || bracketWeights || bracketIntWeightMatch;
       const reportUnit = measured ? 'кг' : massRate ? 'вес не разобран' : 'шт';
       const pRawLetters = pRaw.replace(/[^а-яА-Яa-zA-Z]/g, '');
       if (!pRawLetters && (content.includes('*') || content.includes('×')) && lastItem !== null) {
@@ -3295,7 +3305,7 @@ async function processReport(reportTextRaw) {
   if (refundNotes.length) {
     log(`  Возвратов из отчёта: ${refundNotes.length}.`);
     for (const { header, description, total } of refundNotes) {
-      log(`    - [${header}]: ${description} · ${total}`);
+      log(`    - [${header}]: ${description}${total ? ` · ${total}` : ''}`);
     }
   }
   if (stats.cancelledOzon && stats.cancelledOzon.length) {
