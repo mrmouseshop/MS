@@ -778,7 +778,7 @@ function pyRound(x, ndigits) {
 
 // Версия программы — печатается в начале каждого прогона, чтобы по журналу было видно,
 // какая версия файла реально работала (если вкладка не обновлена или файл откатился).
-const APP_VERSION = '12.12.2026-3 (возвраты на ручную обработку)';
+const APP_VERSION = '14.12.2026-1 (подзаказы и скидки за количество)';
 
 let PRODUCTS_CACHE = {};
 let ARTICLE_CACHE = {}; // товары по артикулу (для маркетплейс-заказов вроде ОЗОН, где ищем не по названию)
@@ -1264,6 +1264,8 @@ function findProductMeta(pRaw, weight, catalog = PRODUCTS_CACHE) {
 // Стрелка (→, ->, =>) обязательна — по ней строка отличается от общей скидки на заказ
 // ("Скидка 10% = −500₽"), которая к одной позиции не относится.
 function parsePerItemDiscountLine(line) {
+  const position = line.trim().match(/^цена\s+позиции\s*:\s*(\d+(?:[.,]\d+)?)\s*₽\s*[-–—]\s*скидка\s+за\s+количество$/i);
+  if (position) return Number(position[1].replace(',', '.'));
   const m = line.trim().match(/^(?:скидк|уценк)[а-яё]*[^\n]*?(?:→|->|=>)\s*(\d+(?:[.,]\d+)?)\s*(?:₽|руб[а-яё]*\.?|р\.?)?\s*$/i);
   return m ? parseFloat(m[1].replace(',', '.')) : null;
 }
@@ -1808,7 +1810,20 @@ function extractReportTotalKopecks(blockText) {
         }
       }
     }
-    if (count > 0) itogoRub = sumRub;
+    if (count > 0) {
+      itogoRub = sumRub;
+      // Общий наличный итог после нескольких подзаказов может повторять уже учтённые суммы.
+      const sections = blockLines.filter(line => /^\s*#\d+\s+заказ\s*:/i.test(line));
+      if (count > 1 && sections.length > 1 && count < sections.length) {
+        const subtotals = [...blockText.matchAll(/^[ \t]*подытог\s*:\s*(\d+(?:[.,]\d+)?)/gim)];
+        const subtotalSum = subtotals.reduce((sum, m) => sum + Number(m[1].replace(',', '.')), 0);
+        const delivery = blockText.match(/^[ \t]*доставка\s*:\s*(\d+(?:[.,]\d+)?)/im);
+        const expected = subtotalSum + (delivery ? Number(delivery[1].replace(',', '.')) : 0);
+        if (subtotals.length === sections.length && Math.abs(lastVal - expected) < Math.abs(sumRub - expected)) {
+          itogoRub = lastVal;
+        }
+      }
+    }
     else if (!seenItemLine) {
       for (const rawLine of blockLines) {
         const total = rawLine.trim().match(/^итого\s*:?\s*(\d.*)$/i);
@@ -2888,7 +2903,7 @@ async function processReport(reportTextRaw) {
       // (сниженной) цене сам по себе — обычная автоскидка на заказ (промокод/процент) не
       // должна применяться к нему ЕЩЁ РАЗ поверх уже сниженной цены. Ловим тег ДО того, как
       // findProductMeta нормализует название и "[SALE]" потеряется вместе с остальным текстом.
-      const alreadyDiscounted = /\[\s*sale\s*\]/i.test(pRaw) || !!itemDiscountMatch;
+      let alreadyDiscounted = /\[\s*sale\s*\]/i.test(pRaw) || !!itemDiscountMatch;
 
       // "Набор"-агрегат (см. BUNDLE_SPLIT_MAP выше) — одна строка отчёта физически
       // раскладывается на НЕСКОЛЬКО разных товаров в отгрузке, а не ищется как одна
@@ -2982,13 +2997,14 @@ async function processReport(reportTextRaw) {
           reportPriceMismatch(productData.name, sellPrice, productData.price, stats);
         } else {
           const unitPriceNote = reportUnit === 'шт' && lines[lineIndex + 1]?.match(
-            /^цена\s+за\s+(?:штуку|шт\.?)\s*:\s*(\d{1,3}(?:[ \u00a0\u202f]\d{3})+|\d+)([.,]\d{1,2})?\s*(?:₽|руб\.?|р\.?)?\s*(?:\/\s*шт\.?)?$/i
+            /^цена\s+за\s+(?:штуку|шт\.?)\s*:\s*(\d{1,3}(?:[ \u00a0\u202f]\d{3})+|\d+)([.,]\d{1,2})?\s*(?:₽|руб\.?|р\.?)?\s*(?:\/\s*шт\.?)?(\s*[-–—]\s*скидка\s+за\s+количество)?$/i
           );
           const unitPriceKop = unitPriceNote
             ? pyRound(Number(unitPriceNote[1].replace(/\s/g, '') + (unitPriceNote[2] || '').replace(',', '.')) * 100)
             : null;
           const hasUnitPrice = Number.isSafeInteger(unitPriceKop) && unitPriceKop > 0;
           if (hasUnitPrice) {
+            if (unitPriceNote[3]) alreadyDiscounted = true;
             log(`  [ЦЕНА ЗА ШТУКУ] «${productData.name}»: ${(unitPriceKop / 100).toFixed(2)} ₽ по уточнению в отчёте.`);
             lineIndex++;
           }
