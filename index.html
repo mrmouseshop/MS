@@ -255,7 +255,7 @@
   <dialog id="photoDialog" class="catalog-dialog" aria-labelledby="photoDialogTitle">
     <h2 id="photoDialogTitle">Обновить фото из NocoDB</h2>
     <p class="hint">В выбранных карточках все старые фото будут заменены снимками из поля Photo. Пустые поля пропускаются.</p>
-    <p class="hint">В МойСклад загружаются JPEG до 16 КиБ на снимок. Исходники остаются в NocoDB.</p>
+    <p class="hint">Перед заменой программа сравнит снимки по порядку. Совпадающие комплекты пропустит. В МойСклад загружаются JPEG до 16 КиБ на снимок. Исходники остаются в NocoDB.</p>
     <div class="toolbar">
       <button id="previewPhotosBtn" class="secondary">Показать предпросмотр</button>
       <button id="selectPhotosBtn" class="secondary" disabled>Выбрать однозначные совпадения</button>
@@ -778,7 +778,7 @@ function pyRound(x, ndigits) {
 
 // Версия программы — печатается в начале каждого прогона, чтобы по журналу было видно,
 // какая версия файла реально работала (если вкладка не обновлена или файл откатился).
-const APP_VERSION = '15.12.2026-1 (отдельная карточка фуагра Selection Origen)';
+const APP_VERSION = '15.12.2026-2 (сравнение фотографий перед заменой)';
 
 let PRODUCTS_CACHE = {};
 let ARTICLE_CACHE = {}; // товары по артикулу (для маркетплейс-заказов вроде ОЗОН, где ищем не по названию)
@@ -3848,8 +3848,35 @@ async function compressCatalogPhoto(blob) {
   }
 }
 
+async function photoDigest(blob) {
+  const hash = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
+  return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+async function sameProductPhoto(image, source) {
+  const href = image.meta?.downloadHref || image.downloadHref || '';
+  const prefix = 'https://api.moysklad.ru/api/remap/1.2';
+  if (!href.startsWith(prefix + '/download/')) throw new Error('Нет ссылки на оригинал фото МойСклада.');
+  const url = new URL(href);
+  if (!url.pathname.startsWith('/api/remap/1.2/download/')) throw new Error('Неверная ссылка на фото.');
+  const response = await msFetch(apiUrl(url.pathname.slice('/api/remap/1.2'.length) + url.search), {
+    headers: msHeaders(), cache: 'no-store'
+  });
+  if (!response.ok) throw new Error(`МойСклад не вернул фото (${response.status}).`);
+  const blob = await response.blob();
+  const digest = await photoDigest(blob);
+  if (digest === source.original || digest === source.compressed) return true;
+  // Одинаковое изображение с другими метаданными сравниваем в формате загрузки.
+  try {
+    return await photoDigest(await compressCatalogPhoto(blob)) === source.compressed;
+  } catch {
+    throw new Error('Не удалось прочитать фото МойСклада. Проверьте обновление Worker.');
+  }
+}
+
 async function downloadNocoPhotos(photos) {
   const images = [];
+  const digests = [];
   let bytes = 0;
   for (const photo of photos) {
     const original = await readNocoPhoto(photo);
@@ -3857,9 +3884,8 @@ async function downloadNocoPhotos(photos) {
       throw new Error(`Сжатие фото «${photo.title}»: ${error.message}`);
     });
     bytes += blob.size;
-    const buffer = await blob.arrayBuffer();
-    const hash = await crypto.subtle.digest('SHA-256', buffer);
-    const fingerprint = Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('');
+    const fingerprint = await photoDigest(blob);
+    digests.push({ original: await photoDigest(original), compressed: fingerprint });
     const content = await new Promise((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = () => resolve(reader.result.split(',')[1]);
@@ -3868,11 +3894,11 @@ async function downloadNocoPhotos(photos) {
     });
     images.push({ filename: `noco-${fingerprint}-${images.length + 1}.jpg`, content });
   }
-  return { images, bytes };
+  return { images, bytes, digests };
 }
 
 async function replaceProductPhotos(row, photos) {
-  const { images, bytes } = await downloadNocoPhotos(photos);
+  const { images, bytes, digests } = await downloadNocoPhotos(photos);
   if (!images.length) throw new Error('В источнике нет фотографий.');
   const url = apiUrl(row.path);
   const response = await photoRequest(msFetch(`${url}?expand=images`, { headers: msHeaders() }), 'Проверка карточки МойСклада');
@@ -3882,8 +3908,22 @@ async function replaceProductPhotos(row, photos) {
   if (product.archived || product.name !== row.product.name || productPhotoSignature(current) !== productPhotoSignature(row.current)) {
     throw new Error('Карточка или фото изменились. Обновите предпросмотр.');
   }
-  if (images.length === current.length && images.every((image, index) => image.filename === current[index].filename)) {
-    return { status: 'Фото совпадают', current };
+  if (images.length === current.length) {
+    let identical = true;
+    try {
+      for (const [index, image] of current.entries()) {
+        if (!await sameProductPhoto(image, digests[index])) {
+          identical = false;
+          break;
+        }
+      }
+    } catch (error) {
+      throw new Error(`Сравнение не выполнено. Фото оставлены без изменений. ${error.message}`);
+    }
+    if (identical) return { status: 'Фото совпадают', current };
+    if (productPhotoSignature(await loadProductPhotos(row.path)) !== productPhotoSignature(current)) {
+      throw new Error('Фото изменились во время сравнения. Обновите предпросмотр.');
+    }
   }
   const updated = await photoRequest(msFetch(url, { method: 'PUT', headers: msHeaders(), body: JSON.stringify({ images }) }), 'Замена фото в МойСкладе');
   if (!updated.ok) throw new Error(`МойСклад отклонил замену фото (${updated.status}).`);
@@ -4201,7 +4241,7 @@ function renderPhotoPreview() {
   for (const row of photoPreview) {
     const tr = document.createElement('tr');
     const cells = ['', row.name || 'Без названия', row.product?.name || '—', '', '',
-      row.reason || (row.review ? 'Проверьте совпадение названий.' : row.shared ? 'Общая карточка. Выберите один комплект фото.' : 'Готово к замене')]
+      row.reason || (row.review ? 'Проверьте совпадение названий.' : row.shared ? 'Общая карточка. Выберите один комплект фото.' : 'Готово к сравнению')]
       .map(value => {
         const cell = document.createElement('td');
         cell.textContent = value;
