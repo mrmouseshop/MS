@@ -255,10 +255,11 @@
   <dialog id="photoDialog" class="catalog-dialog" aria-labelledby="photoDialogTitle">
     <h2 id="photoDialogTitle">Обновить фото из NocoDB</h2>
     <p class="hint">В выбранных карточках все старые фото будут заменены снимками из поля Photo. Пустые поля пропускаются.</p>
-    <p class="hint">Перед заменой программа сравнит снимки по порядку. Совпадающие комплекты пропустит. В МойСклад загружаются JPEG до 16 КиБ на снимок. Исходники остаются в NocoDB.</p>
+    <p class="hint">Совпадения хранятся в этом браузере без срока действия. Полная сверка заново проверит все однозначные и отмеченные вручную карточки без замены. В МойСклад загружаются JPEG до 16 КиБ на снимок.</p>
     <div class="toolbar">
       <button id="previewPhotosBtn" class="secondary">Показать предпросмотр</button>
       <button id="selectPhotosBtn" class="secondary" disabled>Выбрать однозначные совпадения</button>
+      <button id="fullPhotosBtn" class="secondary" disabled>Полная сверка без замены</button>
     </div>
     <p id="photoStatus" class="hint" role="status"></p>
     <div id="photoRowsWrap" class="catalog-preview" hidden>
@@ -269,6 +270,7 @@
     </div>
     <div class="toolbar">
       <button id="closePhotosBtn" class="secondary">Закрыть</button>
+      <button id="comparePhotosBtn" class="secondary" disabled>Сравнить без замены</button>
       <button id="applyPhotosBtn" disabled>Заменить фото в выбранных карточках</button>
     </div>
   </dialog>
@@ -778,7 +780,7 @@ function pyRound(x, ndigits) {
 
 // Версия программы — печатается в начале каждого прогона, чтобы по журналу было видно,
 // какая версия файла реально работала (если вкладка не обновлена или файл откатился).
-const APP_VERSION = '15.12.2026-2 (сравнение фотографий перед заменой)';
+const APP_VERSION = '15.12.2026-4 (постоянная история сверки фото)';
 
 let PRODUCTS_CACHE = {};
 let ARTICLE_CACHE = {}; // товары по артикулу (для маркетплейс-заказов вроде ОЗОН, где ищем не по названию)
@@ -3853,6 +3855,59 @@ async function photoDigest(blob) {
   return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
+async function photoPixels(blob) {
+  const bitmap = await createImageBitmap(blob);
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 64;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, 64, 64);
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(bitmap, 0, 0, 64, 64);
+    return { ratio: bitmap.width / bitmap.height, data: ctx.getImageData(0, 0, 64, 64).data };
+  } finally { bitmap.close(); }
+}
+
+function visuallySame(a, b) {
+  if (Math.abs(Math.log(a.ratio / b.ratio)) > 0.02) return false;
+  let total = 0, large = 0;
+  for (let i = 0; i < a.data.length; i += 4) {
+    const delta = Math.max(...[0, 1, 2].map(c => Math.abs(a.data[i+c] - b.data[i+c])));
+    total += delta;
+    if (delta > 24) large++;
+  }
+  return total <= 5 * 4096 && large <= 41;
+}
+
+// Храним только отпечатки привязки вложений, без ссылок и токенов.
+async function photoCacheKey(row, photos, current) {
+  if (!current.length || photos.length !== current.length ||
+      !current.every(i => i.meta?.href && i.size) ||
+      !photos.every(p => p.signature[0] || (p.signature[1] && p.signature[3]))) return null;
+  const data = [row.path, row.id, photos.map(p => p.signature), productPhotoSignature(current)];
+  return 'photo-match-v1:' + await photoDigest(new Blob([JSON.stringify(data)]));
+}
+
+let photoStorageFailed = false;
+function knownPhotoMatch(key) {
+  // Сохранённые в предыдущей версии отметки времени тоже остаются действительными.
+  try { return !!key && Number(localStorage.getItem(key)) > 0; }
+  catch { photoStorageFailed = true; return false; }
+}
+
+function rememberPhotoMatch(key, matches = true) {
+  if (!key) return;
+  try {
+    if (matches) localStorage.setItem(key, String(Date.now()));
+    else localStorage.removeItem(key);
+  } catch { photoStorageFailed = true; }
+}
+
+function photoStorageWarning() {
+  return photoStorageFailed ? ' Браузер ограничил доступ к истории. При следующей сверке возможна повторная загрузка.' : '';
+}
+
 async function sameProductPhoto(image, source) {
   const href = image.meta?.downloadHref || image.downloadHref || '';
   const prefix = 'https://api.moysklad.ru/api/remap/1.2';
@@ -3868,7 +3923,7 @@ async function sameProductPhoto(image, source) {
   if (digest === source.original || digest === source.compressed) return true;
   // Одинаковое изображение с другими метаданными сравниваем в формате загрузки.
   try {
-    return await photoDigest(await compressCatalogPhoto(blob)) === source.compressed;
+    return visuallySame(await photoPixels(blob), await photoPixels(source.blob));
   } catch {
     throw new Error('Не удалось прочитать фото МойСклада. Проверьте обновление Worker.');
   }
@@ -3885,7 +3940,7 @@ async function downloadNocoPhotos(photos) {
     });
     bytes += blob.size;
     const fingerprint = await photoDigest(blob);
-    digests.push({ original: await photoDigest(original), compressed: fingerprint });
+    digests.push({ original: await photoDigest(original), compressed: fingerprint, blob });
     const content = await new Promise((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = () => resolve(reader.result.split(',')[1]);
@@ -3897,7 +3952,12 @@ async function downloadNocoPhotos(photos) {
   return { images, bytes, digests };
 }
 
-async function replaceProductPhotos(row, photos) {
+async function replaceProductPhotos(row, photos, compareOnly = false, force = false) {
+  if (force) compareOnly = true;
+  const cacheKey = await photoCacheKey(row, photos, row.current);
+  if (force || row.different) rememberPhotoMatch(cacheKey, false);
+  else if (knownPhotoMatch(cacheKey)) return { status: 'Фото совпадают', current: row.current };
+  if (compareOnly && photos.length !== row.current.length) return { different: true };
   const { images, bytes, digests } = await downloadNocoPhotos(photos);
   if (!images.length) throw new Error('В источнике нет фотографий.');
   const url = apiUrl(row.path);
@@ -3912,6 +3972,7 @@ async function replaceProductPhotos(row, photos) {
     let identical = true;
     try {
       for (const [index, image] of current.entries()) {
+        if (!force && !row.different && image.filename === images[index].filename && image.size === digests[index].blob.size) continue;
         if (!await sameProductPhoto(image, digests[index])) {
           identical = false;
           break;
@@ -3920,17 +3981,25 @@ async function replaceProductPhotos(row, photos) {
     } catch (error) {
       throw new Error(`Сравнение не выполнено. Фото оставлены без изменений. ${error.message}`);
     }
-    if (identical) return { status: 'Фото совпадают', current };
+    if (identical) {
+      rememberPhotoMatch(cacheKey);
+      return { status: 'Фото совпадают', current };
+    }
+    if (compareOnly) return { different: true };
     if (productPhotoSignature(await loadProductPhotos(row.path)) !== productPhotoSignature(current)) {
       throw new Error('Фото изменились во время сравнения. Обновите предпросмотр.');
     }
   }
+  if (compareOnly) return { different: true };
   const updated = await photoRequest(msFetch(url, { method: 'PUT', headers: msHeaders(), body: JSON.stringify({ images }) }), 'Замена фото в МойСкладе');
   if (!updated.ok) throw new Error(`МойСклад отклонил замену фото (${updated.status}).`);
   try {
     const saved = await loadProductPhotos(row.path);
     const names = new Set(saved.map(image => image.filename));
-    if (saved.length === images.length && images.every(image => names.has(image.filename))) return { status: 'Фото заменены', current: saved, bytes };
+    if (saved.length === images.length && images.every(image => names.has(image.filename))) {
+      if (images.every((image,i) => saved[i].filename === image.filename)) rememberPhotoMatch(await photoCacheKey(row, photos, saved));
+      return { status: 'Фото заменены', current: saved, bytes };
+    }
   } catch {
     // Успешная запись и недоступное чтение требуют отдельного статуса.
   }
@@ -4190,6 +4259,8 @@ const photoDialog = document.getElementById('photoDialog');
 const previewPhotosBtn = document.getElementById('previewPhotosBtn');
 const selectPhotosBtn = document.getElementById('selectPhotosBtn');
 const applyPhotosBtn = document.getElementById('applyPhotosBtn');
+const comparePhotosBtn = document.getElementById('comparePhotosBtn');
+const fullPhotosBtn = document.getElementById('fullPhotosBtn');
 const closePhotosBtn = document.getElementById('closePhotosBtn');
 const photoStatus = document.getElementById('photoStatus');
 const photoRows = document.getElementById('photoRows');
@@ -4200,8 +4271,9 @@ function renderPhotoControls() {
   const selectedPaths = new Set(photoPreview.filter(row => row.selected).map(row => row.path));
   const selected = selectedPaths.size;
   previewPhotosBtn.disabled = closePhotosBtn.disabled = photoBusy;
-  selectPhotosBtn.disabled = photoBusy || !photoPreview.some(row => !row.reason && row.bulkEligible && !selectedPaths.has(row.path));
-  applyPhotosBtn.disabled = photoBusy || !selected;
+  selectPhotosBtn.disabled = photoBusy || !photoPreview.some(row => !row.reason && !row.cached && row.bulkEligible && !selectedPaths.has(row.path));
+  fullPhotosBtn.disabled = photoBusy || !photoPreview.some(row => !row.reason && (row.bulkEligible || row.selected));
+  comparePhotosBtn.disabled = applyPhotosBtn.disabled = photoBusy || !selected;
   applyPhotosBtn.textContent = selected ? `Заменить фото (${selected})` : 'Заменить фото в выбранных карточках';
   for (const row of photoPreview) {
     if (row.checkbox) {
@@ -4241,14 +4313,15 @@ function renderPhotoPreview() {
   for (const row of photoPreview) {
     const tr = document.createElement('tr');
     const cells = ['', row.name || 'Без названия', row.product?.name || '—', '', '',
-      row.reason || (row.review ? 'Проверьте совпадение названий.' : row.shared ? 'Общая карточка. Выберите один комплект фото.' : 'Готово к сравнению')]
+      row.reason || (row.verified ? 'Фото совпадают' : row.cached ? 'Без изменений · по истории' : row.different ? 'Фото отличаются' : row.review ? 'Проверьте совпадение названий.' : row.shared ? 'Общая карточка. Выберите один комплект фото.' : 'Готово к сравнению')]
       .map(value => {
         const cell = document.createElement('td');
         cell.textContent = value;
         tr.append(cell);
         return cell;
       });
-    if (!row.reason) {
+    row.checkbox = null;
+    if (!row.reason && (!row.cached || !row.bulkEligible)) {
       const check = document.createElement('input');
       check.type = 'checkbox';
       check.setAttribute('aria-label', `Заменить фото для ${row.name}`);
@@ -4261,6 +4334,11 @@ function renderPhotoPreview() {
       });
       row.checkbox = check;
       cells[0].append(check);
+    }
+    if (row.cached && row.bulkEligible && !row.shared) {
+      cells[3].textContent = cells[4].textContent = `${row.current.length} фото`;
+      fragment.append(tr);
+      continue;
     }
     appendPhotoThumbnails(cells[3], row.current?.map(image => ({
       title: image.filename || 'Текущее фото',
@@ -4304,8 +4382,15 @@ previewPhotosBtn.addEventListener('click', async () => {
       if (result instanceof Error) row.reason = result.message;
       else row.current = result;
     }
+    photoStorageFailed = false;
+    let skipped = 0;
+    for (const row of rows) {
+      if (row.reason) continue;
+      row.cached = knownPhotoMatch(await photoCacheKey(row, row.photos, row.current));
+      if (row.cached) skipped++;
+    }
     photoPreview = rows;
-    photoStatus.textContent = `Строк с фото: ${rows.length}. Пустых полей Photo: ${empty}. Выберите карточки для замены.`;
+    photoStatus.textContent = `Строк с фото: ${rows.length}. Пустых полей Photo: ${empty}. Без изменений по истории: ${skipped}.` + photoStorageWarning();
   } catch (error) {
     photoStatus.textContent = `Предпросмотр недоступен. ${error.message}`;
   } finally {
@@ -4317,18 +4402,26 @@ previewPhotosBtn.addEventListener('click', async () => {
 selectPhotosBtn.addEventListener('click', () => {
   const selectedPaths = new Set(photoPreview.filter(row => row.selected).map(row => row.path));
   for (const row of photoPreview) {
-    if (!row.reason && row.bulkEligible && !selectedPaths.has(row.path)) row.selected = true;
+    if (!row.reason && !row.cached && row.bulkEligible && !selectedPaths.has(row.path)) row.selected = true;
   }
   renderPhotoControls();
 });
 
-applyPhotosBtn.addEventListener('click', async () => {
+comparePhotosBtn.addEventListener('click', () => processPhotos(true));
+applyPhotosBtn.addEventListener('click', () => processPhotos(false));
+fullPhotosBtn.addEventListener('click', () => processPhotos(true, true));
+async function processPhotos(compareOnly, force = false) {
   const selected = photoPreview.filter(row => row.selected && !row.reason);
+  if (force) {
+    const manual = new Set(selected.map(row => row.path));
+    selected.push(...photoPreview.filter(row => row.bulkEligible && !row.reason && !manual.has(row.path)));
+  }
   if (photoBusy || !selected.length) return;
   photoBusy = true;
   renderPhotoControls();
   let replaced = 0;
   let unchanged = 0;
+  let different = 0;
   let uploadedBytes = 0;
   photoStatus.textContent = 'Проверяю, что снимки в NocoDB не изменились…';
   try {
@@ -4344,7 +4437,13 @@ applyPhotosBtn.addEventListener('click', async () => {
         continue;
       }
       try {
-        const result = await replaceProductPhotos(row, photos);
+        row.verified = row.cached = false;
+        const result = await replaceProductPhotos(row, photos, compareOnly, force);
+        if (result.different) {
+          different++;
+          row.different = row.selected = true;
+          continue;
+        }
         row.reason = result.status;
         row.current = result.current;
         if (result.status === 'Фото заменены') {
@@ -4352,7 +4451,13 @@ applyPhotosBtn.addEventListener('click', async () => {
           uploadedBytes += result.bytes;
           row.reason += ` · ${(result.bytes / 1024).toFixed(1)} КиБ`;
         }
-        if (result.status === 'Фото совпадают') unchanged++;
+        if (result.status === 'Фото совпадают') {
+          unchanged++;
+          row.verified = row.cached = true;
+          row.different = false;
+          row.reason = '';
+          continue;
+        }
         for (const other of photoPreview) {
           if (other !== row && other.path === row.path && !other.reason) {
             other.reason = 'Общая карточка уже обработана. Обновите предпросмотр.';
@@ -4363,14 +4468,17 @@ applyPhotosBtn.addEventListener('click', async () => {
         row.reason = error.message;
       }
     }
-    photoStatus.textContent = `Заменено: ${replaced}. Фото в заменённых карточках: ${(uploadedBytes / 1024).toFixed(1)} КиБ. Совпали: ${unchanged}. Проверьте: ${selected.length - replaced - unchanged}.`;
+    photoStatus.textContent = compareOnly
+      ? `Без записи. Совпали: ${unchanged}. Отличаются: ${different}. Проверьте: ${selected.length - different - unchanged}.`
+      : `Заменено: ${replaced}. Фото в заменённых карточках: ${(uploadedBytes / 1024).toFixed(1)} КиБ. Совпали: ${unchanged}. Проверьте: ${selected.length - replaced - unchanged}.`;
   } catch (error) {
     photoStatus.textContent = `Не удалось проверить источник. ${error.message}`;
   } finally {
+    photoStatus.textContent += photoStorageWarning();
     photoBusy = false;
     renderPhotoPreview();
   }
-});
+}
 
 document.getElementById('saveSettingsBtn').addEventListener('click', () => {
   saveConfig();
