@@ -780,7 +780,7 @@ function pyRound(x, ndigits) {
 
 // Версия программы — печатается в начале каждого прогона, чтобы по журналу было видно,
 // какая версия файла реально работала (если вкладка не обновлена или файл откатился).
-const APP_VERSION = '16.12.2026-1 (возврат денег на ручную обработку)';
+const APP_VERSION = '17.12.2026-1 (проверка повторных отправлений Ozon, вес и сдача)';
 
 let PRODUCTS_CACHE = {};
 let ARTICLE_CACHE = {}; // товары по артикулу (для маркетплейс-заказов вроде ОЗОН, где ищем не по названию)
@@ -1719,7 +1719,7 @@ function extractReportTotalKopecks(blockText) {
     let carryoverRub = 0.0;
     // Единица — "р", "руб", "рубля", "рублей" ("(100 рублей сдача)", 03.11 заказ 4): раньше
     // "рублей" не проходило, сдача не вычиталась, и вылезала ложная "НЕСОСТЫКОВКА" на её сумму.
-    const carryoverRegex = /\(\s*(\d+(?:[.,]\d+)?)\s*(?:р(?:уб[а-яё]*)?|₽)?\.?\s*(?:к\s+след[а-яё]*\s+заказ[а-яё]*|переплат[а-яё]*|сдач[а-яё]*(?:\s+\S+)*)\s*\)/gi;
+    const carryoverRegex = /\(\s*(\d+(?:[.,]\d+)?)\s*(?:р(?:уб[а-яё]*)?|₽)?\.?\s*(?:к\s+след[а-яё]*\s+заказ[а-яё]*|переплат[а-яё]*|(?:нал(?:ичными)?\.?\s+)?сдач[а-яё]*(?:\s+\S+)*)\s*\)/gi;
     // В хвосте «5150 ₽ Насте на озон 09.10» дата входит в примечание об оплате.
     const tail = tailRaw.replace(/\([^)]*\)/g, ' ')
       .replace(/([а-яёa-z][ \t]+)(?:0?[1-9]|[12]\d|3[01])\.(?:0[1-9]|1[0-2])(?:\.\d{4})?(?![\d.,])/gi, '$1');
@@ -2233,8 +2233,34 @@ function extractOzonReportAmount(lines) {
   return amounts.length === 1 ? amounts[0] : null;
 }
 
+async function previousOzonPostings(date) {
+  const start = new Date(date + 'T00:00:00Z');
+  start.setUTCDate(start.getUTCDate() - 7);
+  const filter = 'moment>=' + start.toISOString().slice(0,10) + ' 00:00:00;moment<' + date + ' 00:00:00';
+  const postings = new Map();
+  for (let offset = 0; ; offset += 1000) {
+    const resp = await msFetch(apiUrl('/entity/demand?filter=' + encodeURIComponent(filter) + '&limit=1000&offset=' + offset), {headers: msHeaders()});
+    if (!resp.ok) throw new Error('Не удалось проверить отправления Ozon за 7 дней, код ' + resp.status);
+    const {rows} = await resp.json();
+    for (const row of rows) {
+      const m = (row.description || '').trim().match(/^\d+\.\d+\s*ОЗОН[^\n]*\n\s*(\d+-\d+-\d+)\s*(?=\n|$)/i);
+      if (m) postings.set(m[1], row.moment.slice(0,10));
+    }
+    if (rows.length < 1000) return postings;
+  }
+}
+
 async function processMarketplaceOrder(header, block, lines, reportDate, stats) {
   const cpRaw = lines[0] || 'OZON';
+  if (/^\d+-\d+-\d+$/.test(cpRaw)) {
+    stats.postings ??= await previousOzonPostings(reportDate);
+    if (stats.postings.has(cpRaw)) {
+      log('  [РУЧНАЯ ОБРАБОТКА] [' + header + '] ' + cpRaw + ' уже встречался ' + stats.postings.get(cpRaw) + '. Проверьте статус и оплату. Повторно не создаю.');
+      stats.repeatedOzon = (stats.repeatedOzon || 0) + 1;
+      return;
+    }
+    stats.postings.set(cpRaw, reportDate);
+  }
   const fullDesc = `${header}\n${block.trim()}`;
 
   // Статус "Отменен" — заказ ОЗОН отменён маркетплейсом. Ничего со склада списывать и
@@ -2292,6 +2318,7 @@ async function processMarketplaceOrder(header, block, lines, reportDate, stats) 
       const spaceW = noWeightField && article.match(/^(\S+)\s+(\d+(?:[.,]\d+)?)$/);
       if (spaceW) {
         article = spaceW[1];
+        if (article.endsWith('.') && !findProductByArticle(article) && findProductByArticle(article.slice(0,-1))) article = article.slice(0,-1);
         weight = parseFloat(spaceW[2].replace(',', '.'));
         noWeightField = false;
         weightMissing = false;
@@ -2552,7 +2579,7 @@ async function processReport(reportTextRaw) {
     const moneyRefund = /^возврат\s+(?:переплаты|денег|денежных\s+средств)(?=\s|[.:,–—-]|$)/i.test(lines[0]);
     const cancellationRefund = /^отмена\s+возврат\s+заказа?\s+№?\s*\d+\s+от\s+\d{1,2}\.\d{2}(?=\s|\.|$)/i.test(lines[0]) &&
       /^итого\s*:?\s*[-−]\s*\d/i.test(total || '') && !lines.some(line => /^\d+[.)]\s*\S/.test(line));
-    if (supplementalEntry && (moneyRefund || cancellationRefund)) {
+    if (supplementalEntry && (moneyRefund || cancellationRefund || /^отмена\s+возврат\s+списание$/i.test(lines[0]))) {
       refundNotes.push({ header, description: lines[0], total });
       log(`  [РУЧНАЯ ОБРАБОТКА] [${header}] ${lines[0]}${total ? ` · ${total}` : ''}`);
       continue;
@@ -2561,7 +2588,9 @@ async function processReport(reportTextRaw) {
       lines.slice(1).every(line => /^(?:(?:доставка|итого)\s*:|[_—-]+$)/i.test(line));
     const deliveryReimbursement = /^оплата\s+сдэк[а-яё]*(?=\s|$)/i.test(lines[0]) &&
       /в\s+выручку\s+не\s+считаем/i.test(total || '') && !lines.some(line => /^\d+[.)]\s*\S/.test(line));
-    if (supplementalEntry && (deliveryNote || deliveryReimbursement)) {
+    const deliveryCorrection = /^я перепутал яндексы/i.test(lines[0]) && /вычитаю из своих расходов/i.test(total || '') &&
+      lines.slice(1).every(l => /^(?:\d+[.)]\s*(?:доставка:|платная отмена)|итого|[_—-]+$)/i.test(l));
+    if (supplementalEntry && (deliveryNote || deliveryReimbursement || deliveryCorrection)) {
       deliveryNotes.push({ header, description: lines[0], total });
       log(`  [ДОСТАВКА] [${header}] ${lines[0]}${total ? ` (${total})` : ''}.`);
       continue;
@@ -2855,6 +2884,7 @@ async function processReport(reportTextRaw) {
         continue;
       }
 
+      if (/^цена за вес:\s*\d+(?:[.,]\d+)?\s*₽?\s*\/\s*100\s*гр?(?:\s|$)/i.test(content)) continue;
       if (!storeLoss && (['аккумулятор', 'термопакет', 'доставк', 'комиссия', 'купон', 'отправка'].some(x => lineLower.includes(x)) ||
           /^пакет(?=$|[\s—–-])/i.test(content))) continue;
 
@@ -3325,6 +3355,7 @@ async function processReport(reportTextRaw) {
     const paymentSum = stats.ozonAmountDifferences.reduce((sum, order) => sum + order.paymentSum, 0);
     log(`  СВЕРКА ОЗОН (сводно): ${stats.ozonAmountDifferences.length} заказ(ов) с разницей. В отчёте ${(reportSum / 100).toFixed(2)} ₽, расчёт платежей по отгрузкам ${(paymentSum / 100).toFixed(2)} ₽, разница ${((reportSum - paymentSum) / 100).toFixed(2)} ₽.`);
   }
+  if (stats.repeatedOzon) log('  [РУЧНАЯ ОБРАБОТКА] Повторных отправлений Ozon пропущено: ' + stats.repeatedOzon + '. Сверьте статусы ранее созданных документов.');
   if (deliveryNotes.length) {
     log(`  Записей о доставке без товаров: ${deliveryNotes.length}.`);
     for (const { header, description, total } of deliveryNotes) {
