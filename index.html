@@ -780,7 +780,7 @@ function pyRound(x, ndigits) {
 
 // Версия программы — печатается в начале каждого прогона, чтобы по журналу было видно,
 // какая версия файла реально работала (если вкладка не обновлена или файл откатился).
-const APP_VERSION = '17.12.2026-1 (проверка повторных отправлений Ozon, вес и сдача)';
+const APP_VERSION = '17.12.2026-2 (набор Wyke Trio по трём карточкам)';
 
 let PRODUCTS_CACHE = {};
 let ARTICLE_CACHE = {}; // товары по артикулу (для маркетплейс-заказов вроде ОЗОН, где ищем не по названию)
@@ -2188,6 +2188,8 @@ const OZON_ARTICLE_PRODUCT_NAMES = {
   'cv_jamon_rodriguez_serrano_500g': 'Хамон Серрано Rodriguez 500гр',
 };
 
+const WYKE_TRIO = ['Чеддер Wyke Mild 200гр', 'Чеддер Wyke Mature Red 250гр', 'Чеддер Wyke Vintage Reserve 200гр'];
+
 function resolveOzonArticle(article) {
   const key = article.toLowerCase();
   const exactProduct = findProductByArticle(article);
@@ -2384,6 +2386,25 @@ async function processMarketplaceOrder(header, block, lines, reportDate, stats) 
   if (!stats.notFound) stats.notFound = [];
   if (!stats.ozonNotes) stats.ozonNotes = [];
   for (const { qty, article, weightMissing, noWeightField, note } of ozonLines) {
+    if (article.toLowerCase() === 'cv_cheddar_wyke_trio_mild_maturered_vintage_650g') {
+      if (!noWeightField || !Number.isInteger(qty) || qty < 1 || note) {
+        blockers.push(article + ': проверьте количество наборов и пометки');
+        continue;
+      }
+      for (const name of WYKE_TRIO) {
+        const card = PRODUCTS_CACHE[name];
+        if (!card) {
+          stats.notFound.push({ header, what: name });
+          blockers.push('Не найдена карточка «' + name + '»');
+        } else if (card.unit !== 'шт' || !(card.price > 0)) {
+          blockers.push('Проверьте единицу и цену «' + name + '»');
+        } else {
+          newItems.push({ quantity: qty, assortment: { meta: card.meta }, price: card.price, _name: name });
+          log('  [OZON] Wyke Trio — ' + name + ' × ' + qty + ' шт.');
+        }
+      }
+      continue;
+    }
     const { productData, qtyMultiplier, multiplierSuffix, baseArticle } = resolveOzonArticle(article);
     if (!productData) {
       log(`  [!!!] ВНИМАНИЕ: ОЗОН-товар с артикулом '${article}' не найден в МоемСкладе! Заказ [${header}] — проведите вручную.`);
