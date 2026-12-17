@@ -358,7 +358,11 @@ async function msFetch(url, opts) {
   let resp;
   for (let attempt = 0; attempt < 6; attempt++) {
     resp = await fetch(url, opts);
-    if (!resp || resp.status !== 429) return resp;
+    // При сбое шлюза повторяем только чтение: запись могла уже пройти.
+    const retryRead = (opts?.method || url?.method || 'GET').toUpperCase() === 'GET' &&
+      [502, 503, 504].includes(resp?.status);
+    if (!resp || attempt === 5 || (resp.status !== 429 && !retryRead)) return resp;
+    if (retryRead) log('  [ПОВТОР] МойСклад вернул ' + resp.status + '. Повторяю чтение (' + (attempt + 1) + '/5).');
     let waitMs = 1000 + attempt * 500;
     try {
       const h = resp.headers && resp.headers.get && resp.headers.get('X-Lognex-Retry-TimeInterval');
@@ -780,7 +784,7 @@ function pyRound(x, ndigits) {
 
 // Версия программы — печатается в начале каждого прогона, чтобы по журналу было видно,
 // какая версия файла реально работала (если вкладка не обновлена или файл откатился).
-const APP_VERSION = '17.12.2026-2 (набор Wyke Trio по трём карточкам)';
+const APP_VERSION = '17.12.2026-3 (повтор чтения при ошибках 502–504)';
 
 let PRODUCTS_CACHE = {};
 let ARTICLE_CACHE = {}; // товары по артикулу (для маркетплейс-заказов вроде ОЗОН, где ищем не по названию)
