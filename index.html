@@ -784,7 +784,7 @@ function pyRound(x, ndigits) {
 
 // Версия программы — печатается в начале каждого прогона, чтобы по журналу было видно,
 // какая версия файла реально работала (если вкладка не обновлена или файл откатился).
-const APP_VERSION = '17.12.2026-3 (повтор чтения при ошибках 502–504)';
+const APP_VERSION = '17.12.2026-5 (время отгрузок по порядку отчёта)';
 
 let PRODUCTS_CACHE = {};
 let ARTICLE_CACHE = {}; // товары по артикулу (для маркетплейс-заказов вроде ОЗОН, где ищем не по названию)
@@ -1632,20 +1632,27 @@ function normalizeDescForCompare(s) {
     .toLowerCase();
 }
 
-async function demandAlreadyExists(cId, dateStr, descText) {
-  const params = `moment>=${dateStr} 00:00:00;moment<=${dateStr} 23:59:59`;
-  const resp = await msFetch(apiUrl('/entity/demand?filter=' + encodeURIComponent(params) + '&limit=1000'), { headers: msHeaders() });
-  if (!resp.ok) {
-    dupCheckFailed('отгрузок', resp.status);
-    return false;
-  }
-  const data = await resp.json();
+async function findDailyDocument(type, cId, dateStr, descText) {
+  const params = 'moment>=' + dateStr + ' 00:00:00;moment<=' + dateStr + ' 23:59:59';
   const descNorm = normalizeDescForCompare(descText);
-  for (const row of (data.rows || [])) {
-    const agentHref = (row.agent && row.agent.meta && row.agent.meta.href) || '';
-    if ((!cId || agentHref.endsWith('/counterparty/' + cId)) && normalizeDescForCompare(row.description) === descNorm) return row;
+  for (let offset = 0; ; offset += 1000) {
+    const path = '/entity/' + type + '?filter=' + encodeURIComponent(params) + '&limit=1000&offset=' + offset;
+    const resp = await msFetch(apiUrl(path), { headers: msHeaders() });
+    if (!resp.ok) {
+      dupCheckFailed(type === 'demand' ? 'отгрузок' : 'платежей', resp.status);
+      return false;
+    }
+    const { rows } = await resp.json();
+    for (const row of rows) {
+      const agentHref = row.agent?.meta?.href || '';
+      if ((!cId || agentHref.endsWith('/counterparty/' + cId)) && normalizeDescForCompare(row.description) === descNorm) return row;
+    }
+    if (rows.length < 1000) return false;
   }
-  return false;
+}
+
+function demandAlreadyExists(cId, dateStr, descText) {
+  return findDailyDocument('demand', cId, dateStr, descText);
 }
 
 async function lossAlreadyExists(dateStr, descTextFull) {
@@ -1666,19 +1673,44 @@ async function lossAlreadyExists(dateStr, descTextFull) {
 }
 
 async function paymentAlreadyExists(cId, dateStr, descText) {
-  const params = `moment>=${dateStr} 00:00:00;moment<=${dateStr} 23:59:59`;
-  const resp = await msFetch(apiUrl('/entity/paymentin?filter=' + encodeURIComponent(params) + '&limit=1000'), { headers: msHeaders() });
-  if (!resp.ok) {
-    dupCheckFailed('платежей', resp.status);
-    return false;
+  return Boolean(await findDailyDocument('paymentin', cId, dateStr, descText));
+}
+
+async function restorePayment(existing, cId, date, desc, header, stats, officeBlock = null) {
+  const label = '[' + header + '] ' + (existing.name || existing.id);
+  const review = reason => {
+    stats.paymentReviews = (stats.paymentReviews || 0) + 1;
+    log('  [РУЧНАЯ ОБРАБОТКА] ' + label + ': ' + reason + '. Автоплатёж пропущен.');
+  };
+  if (existing.applicable === false) return review('отгрузка не проведена');
+  if (existing.sum > 0 && existing.payedSum === existing.sum) return;
+  if (await paymentAlreadyExists(cId, date, desc)) {
+    if (existing.payedSum !== existing.sum) review('найден платёж с тем же описанием, проверьте привязку и сумму');
+    return;
   }
-  const data = await resp.json();
-  const descNorm = normalizeDescForCompare(descText);
-  for (const row of (data.rows || [])) {
-    const agentHref = (row.agent && row.agent.meta && row.agent.meta.href) || '';
-    if (agentHref.endsWith('/counterparty/' + cId) && normalizeDescForCompare(row.description) === descNorm) return true;
+  // Перед записью заново читаем связи, включая оплату с другой датой или описанием.
+  if (!existing.id) return review('нет идентификатора отгрузки');
+  const resp = await msFetch(apiUrl('/entity/demand/' + encodeURIComponent(existing.id)), { headers: msHeaders() });
+  if (!resp.ok) return review('не удалось проверить оплату, код ' + resp.status);
+  const d = await resp.json();
+  if (d.id !== existing.id || !d.meta?.href?.endsWith('/demand/' + existing.id) ||
+      !d.agent?.meta?.href?.endsWith('/counterparty/' + cId) ||
+      !d.organization?.meta?.href?.endsWith('/organization/' + CONFIG.orgId) ||
+      !d.moment?.startsWith(date) || normalizeDescForCompare(d.description) !== normalizeDescForCompare(desc) ||
+      d.applicable !== true || !Number.isSafeInteger(d.sum) || d.sum <= 0 || existing.sum !== d.sum)
+    return review('данные отгрузки изменились или не подтверждены');
+  if (d.payedSum === d.sum) return;
+  if (d.payedSum !== 0 || (d.payments != null && (!Array.isArray(d.payments) || d.payments.length)))
+    return review('есть связанный документ, частичная оплата или не подтверждён нулевой платёж');
+  if (officeBlock !== null) {
+    const total = extractReportTotalKopecks(officeBlock);
+    if (!Number.isFinite(total) || Math.abs(d.sum - total) > Math.max(10000, d.sum * 0.001))
+      return review('нет итога или сумма отгрузки за пределами допуска');
   }
-  return false;
+  if (!await createPaymentIn(cId, d.meta, d.sum, d.moment, desc)) return review('создание платежа не подтверждено');
+  stats.createdPayments++;
+  stats.restoredPayments = (stats.restoredPayments || 0) + 1;
+  log('  => 💰 [ВОССТАНОВЛЕНИЕ] ' + label + ' — входящий платёж ' + (d.sum / 100).toFixed(2) + ' ₽' + drSuffix());
 }
 
 /* ===================== ИТОГО ИЗ ТЕКСТА ЗАКАЗА ===================== */
@@ -2019,7 +2051,7 @@ async function excludeDiscountedItemsAlreadyShipped(items, demand, header) {
 // МоемСкладе. Заказы ОЗОН в статусе "ожидает сборки"/"ожидает отгрузки" ещё не готовы к
 // фактической отправке — отгрузку заводим (чтобы был документ с позициями), но НЕПРОВЕДЁННОЙ,
 // чтобы она не списывала товар со склада раньше времени; см. processMarketplaceOrder.
-async function createDemand(cId, items, dateStr, descText, opts) {
+async function createDemand(cId, items, moment, descText, opts) {
   const applicable = !opts || opts.applicable !== false;
   if (DRY_RUN) {
     const sum = pyRound(items.reduce((s, it) => s + it.quantity * it.price * (1 - (it.discount || 0) / 100), 0));
@@ -2029,7 +2061,7 @@ async function createDemand(cId, items, dateStr, descText, opts) {
     organization: { meta: { href: `${MS_BASE}/entity/organization/${CONFIG.orgId}`, type: 'organization' } },
     agent: { meta: { href: `${MS_BASE}/entity/counterparty/${cId}`, type: 'counterparty' } },
     store: { meta: { href: `${MS_BASE}/entity/store/${CONFIG.storeId}`, type: 'store' } },
-    moment: `${dateStr} 12:00:00`,
+    moment,
     description: descText,
     applicable,
     positions: stripInternalFields(items),
@@ -2040,14 +2072,16 @@ async function createDemand(cId, items, dateStr, descText, opts) {
   return null;
 }
 
-async function createPaymentIn(cId, demandMeta, amountKopecks, dateStr, descText) {
+async function createPaymentIn(cId, demandMeta, amountKopecks, moment, descText) {
   if (DRY_RUN) return true;
   const payload = {
     organization: { meta: { href: `${MS_BASE}/entity/organization/${CONFIG.orgId}`, type: 'organization' } },
     agent: { meta: { href: `${MS_BASE}/entity/counterparty/${cId}`, type: 'counterparty' } },
     sum: amountKopecks,
-    moment: `${dateStr} 12:00:00`,
+    moment,
     description: descText,
+    // Один ключ синхронизации на отгрузку при первом и повторном запуске.
+    syncId: demandMeta.href.split("/").pop(),
     operations: [{ meta: demandMeta, linkedSum: amountKopecks }],
   };
   const resp = await msFetch(apiUrl('/entity/paymentin'), { method: 'POST', headers: msHeaders(), body: JSON.stringify(payload) });
@@ -2056,12 +2090,12 @@ async function createPaymentIn(cId, demandMeta, amountKopecks, dateStr, descText
   return false;
 }
 
-async function createLoss(items, dateStr, descText) {
+async function createLoss(items, moment, descText) {
   if (DRY_RUN) return true;
   const payload = {
     organization: { meta: { href: `${MS_BASE}/entity/organization/${CONFIG.orgId}`, type: 'organization' } },
     store: { meta: { href: `${MS_BASE}/entity/store/${CONFIG.storeId}`, type: 'store' } },
-    moment: `${dateStr} 12:00:00`,
+    moment,
     description: `🎁 Списание подарков по заказу:\n${descText}`,
     positions: stripInternalFields(items),
   };
@@ -2256,7 +2290,7 @@ async function previousOzonPostings(date) {
   }
 }
 
-async function processMarketplaceOrder(header, block, lines, reportDate, stats) {
+async function processMarketplaceOrder(header, block, lines, reportDate, stats, moment) {
   const cpRaw = lines[0] || 'OZON';
   if (/^\d+-\d+-\d+$/.test(cpRaw)) {
     stats.postings ??= await previousOzonPostings(reportDate);
@@ -2358,21 +2392,16 @@ async function processMarketplaceOrder(header, block, lines, reportDate, stats) 
     if (!DRY_RUN) addCancelledOzon({ header, posting: cpRaw, date: reportDate, items, demandId: demandId || null });
   };
 
-  if (await demandAlreadyExists(cId, reportDate, fullDesc)) {
+  const existing = await demandAlreadyExists(cId, reportDate, fullDesc);
+  if (existing) {
     log(`  [ПРОПУСК] Отгрузка ОЗОН [${header}] уже есть в МоемСкладе — дубль не создаю.`);
     if (isCancelled) registerCancelled(null);
-    // Если прошлый прогон оборвался МЕЖДУ созданием отгрузки и платежа (например "Failed to
-    // fetch" — пропала связь), повторный прогон раньше молча пропускал заказ целиком, и платёж
-    // так и не появлялся. Теперь проверяем и платёж тоже (для отменённых/ожидающих он не нужен).
-    if (!isCancelled && !isPendingStatus && !(await paymentAlreadyExists(cId, reportDate, fullDesc))) {
-      log(`  [ПЛАТЁЖ НЕ СОЗДАН] Отгрузка ОЗОН [${header}] уже есть, а входящего платежа к ней нет (похоже, прошлый прогон прервался) — создайте платёж вручную.`);
-      stats.missingPayments++;
-    }
+    if (!isCancelled && !isPendingStatus) await restorePayment(existing, cId, reportDate, fullDesc, header, stats);
     return;
   }
 
   if (isCancelled) {
-    const demandResult = await createDemand(cId, [], reportDate, fullDesc);
+    const demandResult = await createDemand(cId, [], moment, fullDesc);
     if (!demandResult) {
       log(`  [ОШИБКА API] МойСклад не смог создать документ для отменённого заказа ОЗОН [${header}].`);
       return;
@@ -2493,7 +2522,7 @@ async function processMarketplaceOrder(header, block, lines, reportDate, stats) 
     return;
   }
 
-  const demandResult = await createDemand(cId, newItems, reportDate, fullDesc, { applicable: !isPendingStatus });
+  const demandResult = await createDemand(cId, newItems, moment, fullDesc, { applicable: !isPendingStatus });
   if (!demandResult) {
     log(`  [ОШИБКА API] МойСклад не смог создать отгрузку ОЗОН для [${header}].`);
     stats.missingPayments++;
@@ -2517,7 +2546,7 @@ async function processMarketplaceOrder(header, block, lines, reportDate, stats) 
     return;
   }
 
-  log(`  => Отгрузка ОЗОН [${header}] (${cpRaw}) успешно создана!${drSuffix()}`);
+  log(`  => Отгрузка ОЗОН [${header}] (${cpRaw}) успешно создана! Время: ${moment.slice(11)}${drSuffix()}`);
 
   // Сумма из отчёта ОЗОН показывается для сверки. Платёж привязан к сумме отгрузки по каталогу.
   const itemsSum = pyRound(newItems.reduce((s, it) => s + it.quantity * it.price, 0));
@@ -2532,7 +2561,7 @@ async function processMarketplaceOrder(header, block, lines, reportDate, stats) 
     log(`  [ПРОПУСК] Входящий платёж ОЗОН для [${header}] уже есть в МоемСкладе — дубль не создаю.`);
     return;
   }
-  if (await createPaymentIn(cId, demandResult.meta, paymentSum, reportDate, fullDesc)) {
+  if (await createPaymentIn(cId, demandResult.meta, paymentSum, demandResult.moment || moment, fullDesc)) {
     stats.createdPayments++;
     log(`  => 💰 Входящий платёж ОЗОН на ${(paymentSum / 100).toFixed(2)} ₽ для [${header}] создан.${drSuffix()}`);
   } else {
@@ -2542,6 +2571,15 @@ async function processMarketplaceOrder(header, block, lines, reportDate, stats) 
 }
 
 /* ===================== ГЛАВНАЯ ОБРАБОТКА ОТЧЁТА ===================== */
+
+function orderMoment(date, index, count) {
+  // Обычно шаг — минута с полудня. Длинные отчёты должны уместиться в те же сутки.
+  if (count > 86400) throw new Error('В отчёте больше блоков, чем секунд в сутках.');
+  const step = Math.min(60, Math.floor(86400 / count));
+  const seconds = Math.min(43200, 86400 - count * step) + index * step;
+  const time = [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60];
+  return date + ' ' + time.map(n => String(n).padStart(2, '0')).join(':');
+}
 
 async function processReport(reportTextRaw) {
   const reportText = unglueFusedItemMarkers(reportTextRaw);
@@ -2594,7 +2632,10 @@ async function processReport(reportTextRaw) {
   const checkedCatalogPrices = new Set();
   CP_PHONE_CONFLICTS = [];
 
-  for (const [header, block] of orders) {
+  // Индекс в исходном отчёте сохраняет время даже после пропусков и перезапуска.
+  const moments = orders.map((_, i) => orderMoment(reportDate, i, orders.length));
+  for (const [index, [header, block]] of orders.entries()) {
+    const moment = moments[index];
     const lines = mergeParentheticalContinuations(block.trim().split('\n').map(l => l.replace(/\u2060/g, '').trim()).filter(Boolean));
     if (!lines.length) continue;
 
@@ -2639,7 +2680,7 @@ async function processReport(reportTextRaw) {
     // Якорим проверку на начало заголовка — "ОПЛАЧЕН..." (без "N.N" перед "ОЗОН" вплотную)
     // теперь не матчится, а настоящие "1.1 ОЗОН"/"1.2 ОЗОН" — как и раньше.
     if (/^\d+\.\d+\s*ОЗОН/i.test(header)) {
-      await processMarketplaceOrder(header, block, lines, reportDate, stats);
+      await processMarketplaceOrder(header, block, lines, reportDate, stats, moment);
       continue;
     }
 
@@ -3230,16 +3271,11 @@ async function processReport(reportTextRaw) {
         if (existingDemand) {
           log(`  [ПРОПУСК] Отгрузка [${header}] (${name}) уже есть в МоемСкладе (похоже, отчёт уже обрабатывался) — дубль не создаю.`);
           if (existingDemand.applicable !== false) await fillZeroSalePrices(itemsSell, checkedCatalogPrices);
-          // См. такую же проверку в processMarketplaceOrder: отгрузка есть, а платёж мог не
-          // успеть создаться, если прошлый прогон оборвался посередине заказа.
-          if (!(await paymentAlreadyExists(cId, reportDate, fullDesc))) {
-            log(`  [ПЛАТЁЖ НЕ СОЗДАН] Отгрузка [${header}] (${name}) уже есть, а входящего платежа к ней нет (похоже, прошлый прогон прервался) — создайте платёж вручную.`);
-            stats.missingPayments++;
-          }
+          await restorePayment(existingDemand, cId, reportDate, fullDesc, header, stats, block);
         } else {
-          const demandResult = await createDemand(cId, itemsSell, reportDate, fullDesc);
+          const demandResult = await createDemand(cId, itemsSell, moment, fullDesc);
           if (demandResult) {
-            log(`  => Отгрузка [${header}] (${name}) успешно создана!${drSuffix()}`);
+            log(`  => Отгрузка [${header}] (${name}) успешно создана! Время: ${moment.slice(11)}${drSuffix()}`);
             await fillZeroSalePrices(itemsSell, checkedCatalogPrices);
 
             const calculatedKop = itemsSell.reduce((s, it) => s + it.quantity * it.price * (1 - (it.discount || 0) / 100), 0);
@@ -3289,7 +3325,7 @@ async function processReport(reportTextRaw) {
                 const paymentSum = demandResult.sum !== undefined ? demandResult.sum : pyRound(calculatedKop);
                 if (await paymentAlreadyExists(cId, reportDate, paymentDesc)) {
                   log(`  [ПРОПУСК] Входящий платёж для [${header}] (${name}) уже есть в МоемСкладе — дубль не создаю.`);
-                } else if (await createPaymentIn(cId, demandResult.meta, paymentSum, reportDate, paymentDesc)) {
+                } else if (await createPaymentIn(cId, demandResult.meta, paymentSum, demandResult.moment || moment, paymentDesc)) {
                   stats.createdPayments++;
                   log(`  => 💰 Входящий платёж на ${(paymentSum / 100).toFixed(2)} ₽ для [${header}] (${name}) создан` +
                       `${hasMismatch ? ' (в пределах допустимой погрешности — см. уведомление выше)' : (Math.abs(diffKop) > 1 ? ' (сумма позиций совпала с отчётом с точностью до округления)' : ' (сумма позиций совпала с отчётом)')}.${drSuffix()}`);
@@ -3329,7 +3365,7 @@ async function processReport(reportTextRaw) {
                         items: itemsLoss.map(it => ({ name: it._name, qty: it.quantity })) });
         }
       } else {
-        const lossResult = await createLoss(itemsLoss, reportDate, fullDesc);
+        const lossResult = await createLoss(itemsLoss, existingDemand?.moment || moment, fullDesc);
         if (lossResult) {
           log(`  => 🎁 Списание подарков для [${header}] (${name}) успешно создано!${drSuffix()}`);
           if (lossResult.id) {
@@ -3372,6 +3408,8 @@ async function processReport(reportTextRaw) {
   if (stats.createdPayments > 0) {
     log(`  [OK] Входящих платежей ${DRY_RUN ? 'в тестовом прогоне' : 'создано'}: ${stats.createdPayments}.`);
   }
+  if (stats.restoredPayments) log('  Из них восстановлено по существующим отгрузкам: ' + stats.restoredPayments + drSuffix());
+  if (stats.paymentReviews) log('  [РУЧНАЯ ОБРАБОТКА] Требуют сверки оплаты: ' + stats.paymentReviews + '.');
   if (stats.missingPayments > 0) {
     log(`  ПЛАТЁЖ НЕ СОЗДАН (сводно): ${stats.missingPayments} заказ(ов) без входящего платежа — создайте вручную в МоемСкладе.`);
   }
