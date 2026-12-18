@@ -784,7 +784,7 @@ function pyRound(x, ndigits) {
 
 // Версия программы — печатается в начале каждого прогона, чтобы по журналу было видно,
 // какая версия файла реально работала (если вкладка не обновлена или файл откатился).
-const APP_VERSION = '17.12.2026-5 (время отгрузок по порядку отчёта)';
+const APP_VERSION = '18.12.2026-1 (проверка контрагента после сбоя и сводка пропусков)';
 
 let PRODUCTS_CACHE = {};
 let ARTICLE_CACHE = {}; // товары по артикулу (для маркетплейс-заказов вроде ОЗОН, где ищем не по названию)
@@ -1551,17 +1551,19 @@ async function appendCounterpartyAlias(row, reportName) {
   }
 }
 
-async function getOrCreateCounterparty(name, phone) {
+async function getOrCreateCounterparty(name, phone, lookupOnly = false) {
   const phoneKey = counterpartyPhoneKeys(phone)[0];
+  let searchFailed = false;
 
   if (phoneKey) {
     const resp = await msFetch(apiUrl('/entity/counterparty?search=' + encodeURIComponent(phoneKey)), { headers: msHeaders() });
+    searchFailed = !resp.ok;
     if (resp.ok) {
       const data = await resp.json();
       const match = (data.rows || []).find(row => counterpartyPhoneKeys(row.phone).includes(phoneKey));
       if (match) {
         log(`  [Контрагент] Найден по ТЕЛЕФОНУ: ${match.name} (ID: ${match.id})`);
-        await appendCounterpartyAlias(match, name);
+        if (!lookupOnly) await appendCounterpartyAlias(match, name);
         return match.id;
       }
     }
@@ -1586,6 +1588,11 @@ async function getOrCreateCounterparty(name, phone) {
     if (phoneKey) conflict = sameName.find(row => counterpartyPhoneKeys(row.phone).length) || sameName[0];
   }
 
+  if (lookupOnly) return null;
+  if (!resp.ok || searchFailed) {
+    log('  [ОШИБКА API] Не удалось проверить контрагента. Новую карточку не создаю во избежание дубля.');
+    return null;
+  }
   let id;
   if (DRY_RUN) {
     id = 'dryrun-cp-' + Math.random().toString(36).slice(2, 10);
@@ -1594,6 +1601,12 @@ async function getOrCreateCounterparty(name, phone) {
     if (phone) newCp.phone = phone;
     const created = await msFetch(apiUrl('/entity/counterparty'), { method: 'POST', headers: msHeaders(), body: JSON.stringify(newCp) });
     if (created.status !== 200 && created.status !== 201) {
+      if ([502, 503, 504].includes(created.status)) {
+        log('  [ПОВТОР] Ошибка ' + created.status + ' при создании контрагента. Повторно проверяю карточку без повторной записи.');
+        await sleepMs(1500);
+        const found = await getOrCreateCounterparty(name, phone, true);
+        if (found) return found;
+      }
       log(`  [ОШИБКА API] Не удалось создать контрагента '${name}'. ${await created.text()}`);
       return null;
     }
@@ -2378,7 +2391,10 @@ async function processMarketplaceOrder(header, block, lines, reportDate, stats, 
   }
 
   const cId = await getOrCreateCounterparty(cpRaw, '');
-  if (!cId) return;
+  if (!cId) {
+    stats.failedAgents.push({ header, name: cpRaw });
+    return;
+  }
 
   // Отменённый заказ — в сводку и в карточку "❌ Отменённые ОЗОН — проверить" (см. выше).
   const registerCancelled = (demandId) => {
@@ -2626,6 +2642,7 @@ async function processReport(reportTextRaw) {
   // (см. итоговый вывод перед 'Готово.'), чтобы не листать весь длинный журнал в поисках
   // несостыковок/непроведённых платежей вручную.
   const stats = { mismatchKop: 0, mismatchOrders: 0, createdPayments: 0, missingPayments: 0, lossDocs: 0, priceCheckCount: 0, priceCheckDiffKop: 0, skippedEmptyOrders: [], nameMismatches: [], ozonAmountDifferences: [] };
+  stats.failedAgents = [];
   const skippedStoreLosses = [];
   const deliveryNotes = [];
   const refundNotes = [];
@@ -3266,6 +3283,7 @@ async function processReport(reportTextRaw) {
     } else {
       const fullDesc = `${header}\n${block.trim()}`;
       const cId = await getOrCreateCounterparty(name, findPhone(block));
+      if (!cId) stats.failedAgents.push({ header, name });
       if (cId) {
         existingDemand = await demandAlreadyExists(cId, reportDate, fullDesc);
         if (existingDemand) {
@@ -3496,7 +3514,14 @@ async function processReport(reportTextRaw) {
   log(`  Списаний (подарков) создано: ${stats.lossDocs}`);
   log('');
 
-  log('Готово.');
+  if (stats.failedAgents.length) {
+    for (const {header, name} of stats.failedAgents) {
+      log('  [РУЧНАЯ ОБРАБОТКА] [' + header + '] ' + name + ' — контрагент не подтверждён. Отгрузка и платёж в этом запуске не создавались.');
+    }
+    log('[ОШИБКА API] Пропущено заказов из-за контрагентов: ' + stats.failedAgents.length + '. Повторите исходный отчёт после восстановления связи.');
+  } else {
+    log('Готово.');
+  }
 }
 
 /* ===================== ЦЕНЫ ИЗ NOCODB ===================== */
