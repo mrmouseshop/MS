@@ -784,7 +784,7 @@ function pyRound(x, ndigits) {
 
 // Версия программы — печатается в начале каждого прогона, чтобы по журналу было видно,
 // какая версия файла реально работала (если вкладка не обновлена или файл откатился).
-const APP_VERSION = '19.12.2026-1 (наборы, подарки и ручная оплата при долге)';
+const APP_VERSION = '19.12.2026-2 (скидки наборов без сводных строк)';
 
 let PRODUCTS_CACHE = {};
 let ARTICLE_CACHE = {}; // товары по артикулу (для маркетплейс-заказов вроде ОЗОН, где ищем не по названию)
@@ -2456,6 +2456,15 @@ async function processMarketplaceOrder(header, block, lines, reportDate, stats, 
       continue;
     }
     const { productData, qtyMultiplier, multiplierSuffix, baseArticle } = resolveOzonArticle(article);
+    const mappedName = OZON_ARTICLE_PRODUCT_NAMES[article.toLowerCase()];
+    if (mappedName && productData && !namesMatchExactly(mappedName, productData.name)) {
+      if (article.toLowerCase() === 'cv_jamon_espana_ceboiberico_8kg') {
+        blockers.push(article + ' указывает на «' + productData.name + '». Требуется «' + mappedName + '». Проверьте артикул в МойСкладе');
+        continue;
+      }
+      log('  [ПРОВЕРЬТЕ НАЗВАНИЕ] [' + header + '] По артикулу ' + article + ' выбрана карточка «' + productData.name + '». В таблице соответствий указана «' + mappedName + '».');
+      stats.nameMismatches.push({reportName: article + ' / ' + mappedName, catalogName: productData.name});
+    }
     if (!productData) {
       log(`  [!!!] ВНИМАНИЕ: ОЗОН-товар с артикулом '${article}' не найден в МоемСкладе! Заказ [${header}] — проведите вручную.`);
       stats.notFound.push({ header, what: `артикул '${article}'` });
@@ -2591,6 +2600,19 @@ async function processMarketplaceOrder(header, block, lines, reportDate, stats, 
 
 // В сводке «Наборы» указаны суммы уже после скидки каждой группы, до общего купона.
 function applySetTotals(groups, totals, items, block, header) {
+  // Без строк «Наборы» используем подытог и рублёвую скидку внутри каждого #N.
+  if (!totals.length) {
+    totals = [];
+    for (const {number, lines} of groups) {
+      const subtotals = lines.map(l => l.match(/^подытог\s*:\s*(\d+)\s*₽?$/i)).filter(Boolean);
+      const rates = lines.filter(l => !/^\d+[.)]\s*/.test(l) && l.includes('%'));
+      if (subtotals.length !== 1 || rates.length > 1) return false;
+      const discount = rates[0]?.match(/^\(\s*[-−–]\s*(\d+)\s*%\s*\)\s*=\s*[-−–]\s*(\d+)\s*₽?$/);
+      const subtotal = Number(subtotals[0][1]);
+      if (rates.length && (!discount || Math.abs(subtotal * Number(discount[1])/100 - Number(discount[2])) > 1)) return false;
+      totals.push({number, kop: (subtotal - Number(discount?.[2] || 0)) * 100});
+    }
+  }
   if (groups.length !== totals.length || groups[0]?.start !== 0) return false;
   for (const [i, group] of groups.entries()) {
     const part = items.slice(group.start, groups[i+1]?.start);
@@ -2601,7 +2623,7 @@ function applySetTotals(groups, totals, items, block, header) {
     }
     const sum = part.reduce((s,it) => s + it.quantity * it.price * (1 - (it.discount || 0)/100), 0);
     if (Math.abs(sum - totals[i].kop) > 50 * part.length) return false;
-    log('  [НАБОРЫ] #' + group.number + ' — ' + part.length + ' поз., скидка ' + percent + '%, сумма до купона ' + (sum/100).toFixed(2) + ' ₽.');
+    log('  [НАБОРЫ] #' + group.number + ' — ' + part.length + ' поз., скидка ' + percent + '%, по отчёту до купона ' + (totals[i].kop/100).toFixed(2) + ' ₽.');
   }
   const coupon = Math.round((detectFlatDiscountRub(block) || 0) * 100);
   const target = totals.reduce((s,t) => s+t.kop, 0) - coupon;
@@ -3252,7 +3274,7 @@ async function processReport(reportTextRaw) {
     }
 
     // --- АВТОСКИДКА ---
-    if (setTotals.length) {
+    if (setTotals.length || (groups.length > 1 && groups.some(g => g.lines.some(l => /^подытог\s*:/i.test(l))))) {
       if (missingSaleItems.length || !applySetTotals(groups, setTotals, itemsSell, block, header)) {
         const reason = 'Не удалось сверить состав и суммы наборов. Проверьте скидки и купон.';
         log('  [РУЧНАЯ ОБРАБОТКА] [' + header + '] ' + reason);
