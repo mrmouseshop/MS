@@ -784,7 +784,7 @@ function pyRound(x, ndigits) {
 
 // Версия программы — печатается в начале каждого прогона, чтобы по журналу было видно,
 // какая версия файла реально работала (если вкладка не обновлена или файл откатился).
-const APP_VERSION = '21.12.2026-1 (уточнение цены за вес и суммы позиции)';
+const APP_VERSION = '21.12.2026-3 (Rodriguez по штукам и возврат за невложенный товар)';
 
 let PRODUCTS_CACHE = {};
 let ARTICLE_CACHE = {}; // товары по артикулу (для маркетплейс-заказов вроде ОЗОН, где ищем не по названию)
@@ -1689,7 +1689,7 @@ async function paymentAlreadyExists(cId, dateStr, descText) {
   return Boolean(await findDailyDocument('paymentin', cId, dateStr, descText));
 }
 
-async function restorePayment(existing, cId, date, desc, header, stats, officeBlock = null) {
+async function restorePayment(existing, cId, date, desc, header, stats, officeBlock = null, netKop = null) {
   const label = '[' + header + '] ' + (existing.name || existing.id);
   const review = reason => {
     stats.paymentReviews = (stats.paymentReviews || 0) + 1;
@@ -1716,7 +1716,8 @@ async function restorePayment(existing, cId, date, desc, header, stats, officeBl
   if (d.payedSum !== 0 || (d.payments != null && (!Array.isArray(d.payments) || d.payments.length)))
     return review('есть связанный документ, частичная оплата или не подтверждён нулевой платёж');
   if (officeBlock !== null) {
-    const total = extractReportTotalKopecks(officeBlock);
+    if (netKop !== null && d.sum !== netKop) return review('сумма старой отгрузки не совпадает с оплатой после возврата');
+    const total = netKop ?? extractReportTotalKopecks(officeBlock);
     if (!Number.isFinite(total) || Math.abs(d.sum - total) > Math.max(10000, d.sum * 0.001))
       return review('нет итога или сумма отгрузки за пределами допуска');
   }
@@ -2236,6 +2237,7 @@ const OZON_ARTICLE_QTY_MULTIPLIER = {
 };
 
 const OZON_ARTICLE_PRODUCT_NAMES = {
+  'cv_jamon_legado_ceboiberico_60g_x3': 'Хамон Себо Иберико LEGADO 60гр',
   'cv_jamon_espana_ceboiberico_8kg': 'Хамон Себо Иберико нога Espana ~8кг (без набора)',
   'cv_jamon_rodriguez_serrano_500g': 'Хамон Серрано Rodriguez 500гр',
 };
@@ -2381,6 +2383,12 @@ async function processMarketplaceOrder(header, block, lines, reportDate, stats, 
         weight = null;
         weightMissing = true;
       }
+      if (weight !== null && article.toLowerCase() === 'cv_jamon_rodriguez_serrano_500g' &&
+          Number.isInteger(qty) && qty > 0) {
+        log('  [OZON] [' + header + '] Rodriguez 500 г: ' + qty + ' шт., справочный вес ' + weight + ' кг не учитываю.');
+        weight = null;
+        noWeightField = true;
+      }
       ozonLines.push({ qty: weight !== null ? weight : qty, article, weightMissing, noWeightField, note });
     }
   }
@@ -2458,7 +2466,7 @@ async function processMarketplaceOrder(header, block, lines, reportDate, stats, 
     const { productData, qtyMultiplier, multiplierSuffix, baseArticle } = resolveOzonArticle(article);
     const mappedName = OZON_ARTICLE_PRODUCT_NAMES[article.toLowerCase()];
     if (mappedName && productData && !namesMatchExactly(mappedName, productData.name)) {
-      if (article.toLowerCase() === 'cv_jamon_espana_ceboiberico_8kg') {
+      if (['cv_jamon_espana_ceboiberico_8kg', 'cv_jamon_legado_ceboiberico_60g_x3'].includes(article.toLowerCase())) {
         blockers.push(article + ' указывает на «' + productData.name + '». Требуется «' + mappedName + '». Проверьте артикул в МойСкладе');
         continue;
       }
@@ -2648,6 +2656,42 @@ function applySetTotals(groups, totals, items, block, header) {
   return true;
 }
 
+// Для явно указанного остатка после возврата сверяем округление купона
+// и по сумме документа, и по каждой строке. Шаг скидки — 0,01 процентного пункта.
+function reconcileRefundCoupon(items, target) {
+  const amounts = items.map(it => it.quantity * it.price);
+  const net = amounts.map((a,i) => a * (1 - (items[i].discount || 0) / 100));
+  const sum = net.reduce((s,n) => s+n, 0);
+  if (Math.abs(sum - target) > 50 * items.length + 1) return false;
+  // Корректируем только строки со скидкой. Ограничиваем поиск и исключаем
+  // половины копейки, которые могут округляться по-разному в браузере и МС.
+  const choices = [];
+  let fixed = 0, rounded = 0;
+  for (const [i,it] of items.entries()) {
+    if (!it.discount || choices.length >= 12) {
+      fixed += net[i];
+      rounded += pyRound(net[i]);
+      continue;
+    }
+    const rates = [0,1,-1].map(delta => (Math.round(it.discount * 100) + delta)/100);
+    const options = rates.filter(rate => rate >= 0 && rate < 100)
+      .map(rate => ({rate, value: amounts[i] * (1-rate/100)}))
+      .filter(o => Math.abs(o.value % 1 - 0.5) > 1e-8);
+    choices.push({it, options});
+  }
+  function fit(i, raw, cents) {
+    if (i === choices.length) return cents === target && pyRound(raw) === target;
+    for (const {rate, value} of choices[i].options) {
+      if (fit(i+1, raw+value, cents+pyRound(value))) {
+        choices[i].it.discount = rate;
+        return true;
+      }
+    }
+    return false;
+  }
+  return fit(0, fixed, rounded);
+}
+
 function orderMoment(date, index, count) {
   // Обычно шаг — минута с полудня. Длинные отчёты должны уместиться в те же сутки.
   if (count > 86400) throw new Error('В отчёте больше блоков, чем секунд в сутках.');
@@ -2684,7 +2728,9 @@ async function processReport(reportTextRaw) {
     NOT_LETTER_BEFORE_TRAIL + 'выручка' + NOT_LETTER_AFTER_TRAIL + '\\s*:?\\s*\\d+(?:[.,]\\d+)?',
     'i'
   ));
-  const ordersSectionText = trailerMatch ? reportText.slice(0, trailerMatch.index) : reportText;
+  // Вариант «Итого / Оплачено» только перед списком курьера, не внутри заказа с долгом.
+  const paidFooter = reportText.match(/^[ \t]*итого\s*:\s*\d+(?:[.,]\d+)?\s*\n\s*оплачено\s*:\s*\d+(?:[.,]\d+)?[\s_—-]+(?=доставки\s+максим|максим\s+доставки)/im);
+  const ordersSectionText = reportText.slice(0, Math.min(trailerMatch?.index ?? reportText.length, paidFooter?.index ?? reportText.length));
 
   // Заказы с маркетплейсов (ОЗОН и т.п.) оформлены заголовком вида "1.1 ОЗОН" —
   // добавляем как отдельную альтернативу заголовка, наравне с "N. ОПЛАЧЕН".
@@ -2718,6 +2764,25 @@ async function processReport(reportTextRaw) {
 
     const total = lines.find(line => /^итого(?=\s|:|$)/i.test(line));
     const supplementalEntry = /^0\.\d+$/.test(header);
+    const omittedLines = lines.filter(line => /^\d+[.)]\s*.+\(\s*не\s+(?:положили|доложили)\s*\/\s*возврат\s*\)$/i.test(line));
+    let netKop = null;
+    if (omittedLines.length === 1 && !supplementalEntry) {
+      const removed = omittedLines[0].match(/=\s*(\d+)\s*₽\s*\(/);
+      const paid = total?.match(/^итого\s*:\s*(\d+)\s*₽\s*(?:нал|сбп)?\s*\(\s*(\d+)\s+вернули\s+(\d+)\s*\)$/i);
+      if (removed && paid && +removed[1] === +paid[3] && +paid[3] > 0 && +paid[2] > 0 &&
+          +paid[1] === +paid[2] + +paid[3] && extractReportTotalKopecks(block) === +paid[1]*100) {
+        netKop = +paid[2]*100;
+        lines.splice(lines.indexOf(omittedLines[0]), 1);
+        log('  [ВОЗВРАТ УЧТЁН] [' + header + '] Исключено из отгрузки и списания: ' + omittedLines[0] +
+          '. Остаток к оплате ' + paid[2] + ' ₽.');
+      }
+    }
+    if (omittedLines.length && netKop === null) {
+      const description = 'Не отгружать без сверки возврата: ' + omittedLines.join(' / ');
+      refundNotes.push({ header, description, total });
+      log('  [РУЧНАЯ ОБРАБОТКА] [' + header + '] ' + description);
+      continue;
+    }
     // У возврата переплаты список товаров объясняет сумму (например, позиции «не доложили»).
     const moneyRefund = /^возврат\s+(?:переплаты|денег|денежных\s+средств)(?=\s|[.:,–—-]|$)/i.test(lines[0]);
     const cancellationRefund = /^отмена\s+возврат\s+заказа?\s+№?\s*\d+\s+от\s+\d{1,2}\.\d{2}(?=\s|\.|$)/i.test(lines[0]) &&
@@ -2842,6 +2907,7 @@ async function processReport(reportTextRaw) {
     for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
       const line = lines[lineIndex];
       const lineLower = line.toLowerCase();
+      if (/^подытг\s*:\s*\d+(?:[.,]\d+)?\s*₽?$/i.test(line)) continue;
       if (/•\s*этаж\s*[-−]?\s*\d+\s*$/i.test(line) && !/^\d+[.)]\s/.test(line)) continue;
       if (/^оплачено\s*:.*\(\s*долг\s+\d/i.test(line)) {
         debtNote = line;
@@ -3346,7 +3412,14 @@ async function processReport(reportTextRaw) {
           // при одной [SALE]-позиции на 3000₽ из 36000₽ уходило бы только ~92₽).
           const rawTotalRub = itemsSell.filter(it => !isDiscountExcluded(it)).reduce((s, it) => s + it.quantity * it.price, 0) / 100;
           if (rawTotalRub > 0) {
-            discountPercent = Math.round((flatDiscountRub / rawTotalRub) * 10000) / 100; // до 2 знаков после запятой
+            // Суммы весовых строк в отчёте округлены до рубля. При явно указанном
+            // остатке учитываем разницу округления в распределении купона.
+            let distributedRub = flatDiscountRub;
+            if (netKop !== null) {
+              const fromNet = (itemsSell.reduce((s,it) => s + it.quantity * it.price, 0) - netKop) / 100;
+              if (fromNet > 0 && Math.abs(fromNet - flatDiscountRub) <= itemsSell.length * 0.5) distributedRub = fromNet;
+            }
+            discountPercent = Math.round((distributedRub / rawTotalRub) * 10000) / 100;
             discountLabel = `${flatDiscountRub}₽ (~${discountPercent}%)`;
           }
         }
@@ -3367,6 +3440,12 @@ async function processReport(reportTextRaw) {
       }
     }
 
+    if (netKop !== null && (missingSaleItems.length || !itemsSell.length || !reconcileRefundCoupon(itemsSell, netKop))) {
+      const reason = 'Не удалось сверить остаток после возврата. Документы не созданы.';
+      log('  [РУЧНАЯ ОБРАБОТКА] [' + header + '] ' + reason);
+      refundNotes.push({header, description:reason, total});
+      continue;
+    }
     // --- ОТГРУЗКА ---
     let existingDemand;
     if (storeLoss) {
@@ -3398,7 +3477,7 @@ async function processReport(reportTextRaw) {
         if (existingDemand) {
           log(`  [ПРОПУСК] Отгрузка [${header}] (${name}) уже есть в МоемСкладе (похоже, отчёт уже обрабатывался) — дубль не создаю.`);
           if (existingDemand.applicable !== false) await fillZeroSalePrices(itemsSell, checkedCatalogPrices);
-          if (!debtNote) await restorePayment(existingDemand, cId, reportDate, fullDesc, header, stats, block);
+          if (!debtNote) await restorePayment(existingDemand, cId, reportDate, fullDesc, header, stats, block, netKop);
         } else {
           const demandResult = await createDemand(cId, itemsSell, moment, fullDesc);
           if (demandResult) {
@@ -3406,7 +3485,7 @@ async function processReport(reportTextRaw) {
             await fillZeroSalePrices(itemsSell, checkedCatalogPrices);
 
             const calculatedKop = itemsSell.reduce((s, it) => s + it.quantity * it.price * (1 - (it.discount || 0) / 100), 0);
-            const reportKop = extractReportTotalKopecks(block);
+            const reportKop = netKop ?? extractReportTotalKopecks(block);
             if (reportKop === null) {
               log(`  [ПЛАТЁЖ] В заказе не нашлась строка 'Итого' для сверки — платёж не создаю, проведите вручную.`);
               stats.missingPayments++;
@@ -3447,7 +3526,10 @@ async function processReport(reportTextRaw) {
                 stats.mismatchOrders++;
               }
 
-              if (debtNote) {
+              if (netKop !== null && (demandResult.sum ?? pyRound(calculatedKop)) !== netKop) {
+                log('  [РУЧНАЯ ОБРАБОТКА] [' + header + '] МойСклад вернул другую сумму отгрузки после возврата. Платёж не создан.');
+                stats.missingPayments++;
+              } else if (debtNote) {
                 log('  [ПЛАТЁЖ] Автоматическая оплата отключена из-за долга.');
               } else if (Math.abs(diffKop) <= toleranceKop) {
                 const paymentDesc = fullDesc;
