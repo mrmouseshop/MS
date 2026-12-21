@@ -784,7 +784,7 @@ function pyRound(x, ndigits) {
 
 // Версия программы — печатается в начале каждого прогона, чтобы по журналу было видно,
 // какая версия файла реально работала (если вкладка не обновлена или файл откатился).
-const APP_VERSION = '19.12.2026-2 (скидки наборов без сводных строк)';
+const APP_VERSION = '21.12.2026-1 (уточнение цены за вес и суммы позиции)';
 
 let PRODUCTS_CACHE = {};
 let ARTICLE_CACHE = {}; // товары по артикулу (для маркетплейс-заказов вроде ОЗОН, где ищем не по названию)
@@ -919,7 +919,7 @@ const MANUAL_MAP = {
   'фуагра gourmet finest cuisine': 'Фуагра 200гр жб',
   // Бри и Камамбер Field Dairy — в каталоге ОДНА общая карточка на оба сыра (подтверждено 02.11).
   // Набор Манчего 300гр — одна общая карточка-ассорти на все вкусы (подтверждено 07.11).
-  'набор манчего 300гр': 'Набор Манчего ассорти 300гр (Трюфель, Курадо, Розмарин, Анчоус, Черный чеснок, Халапеньо, Чили)',
+  'набор манчего 300гр': 'Набор Манчего ассорти 300гр  (Трюфель, Курадо, Розмарин, Анчоус, Черный чеснок, Халапеньо, Чили, Песто, Дьябло)',
   'бри field dairy': 'Бри/Камамбер Field Dairy 125гр',
   'камамбер field dairy': 'Бри/Камамбер Field Dairy 125гр',
   'old irish luck': 'Old Irish (Ассорти вес) Porter Beer / OAK Smoked / Red Wine / Shraracha / Whiskey / Luck o’ Irish',
@@ -2733,7 +2733,10 @@ async function processReport(reportTextRaw) {
       /в\s+выручку\s+не\s+считаем/i.test(total || '') && !lines.some(line => /^\d+[.)]\s*\S/.test(line));
     const deliveryCorrection = /^я перепутал яндексы/i.test(lines[0]) && /вычитаю из своих расходов/i.test(total || '') &&
       lines.slice(1).every(l => /^(?:\d+[.)]\s*(?:доставка:|платная отмена)|итого|[_—-]+$)/i.test(l));
-    if (supplementalEntry && (deliveryNote || deliveryReimbursement || deliveryCorrection)) {
+    const paidDelivery = /^оплачен[ао]?\s+за\s+доставку(?:\s|$)/i.test(lines[0]) &&
+      /в\s+выручку\s+не\s+ид[её]т/i.test(total || '') &&
+      lines.slice(1).every(l => l === total || /заказ\s*№?\s*\d+\s+от\s+\d+\.\d+/i.test(l) || /^[_—-]+$/.test(l));
+    if (supplementalEntry && (deliveryNote || deliveryReimbursement || deliveryCorrection || paidDelivery)) {
       deliveryNotes.push({ header, description: lines[0], total });
       log(`  [ДОСТАВКА] [${header}] ${lines[0]}${total ? ` (${total})` : ''}.`);
       continue;
@@ -3046,7 +3049,10 @@ async function processReport(reportTextRaw) {
         continue;
       }
 
-      if (/^цена за вес:\s*\d+(?:[.,]\d+)?\s*₽?\s*\/\s*100\s*гр?(?:\s|$)/i.test(content)) continue;
+      if (/^цена\s+(?:за\s+вес|позиции)\s*:/i.test(content)) {
+        missingSaleItems.push('не удалось привязать уточнение цены «' + content + '»');
+        continue;
+      }
       if (!storeLoss && (['аккумулятор', 'термопакет', 'доставк', 'комиссия', 'купон', 'отправка'].some(x => lineLower.includes(x)) ||
           /^пакет(?=$|[\s—–-])/i.test(content))) continue;
 
@@ -3195,7 +3201,24 @@ async function processReport(reportTextRaw) {
       } else {
         let sellPrice = productData.price;
         let catalogPriceCandidate = null;
-        if (itemDiscountMatch) {
+        // Уточнение сразу под товаром заменяет исходную цену только в этой отгрузке.
+        let noteIndex = lineIndex + 1;
+        while (/^куски\s*:/i.test(lines[noteIndex] || '')) noteIndex++;
+        const note = lines[noteIndex] || '';
+        const rateNote = reportUnit === 'кг' && note.match(/^цена\s+за\s+вес\s*:\s*(\d+(?:[.,]\d{1,2})?)\s*₽?\s*\/\s*(100\s*гр?|кг)(?:\s*[-–—]\s*.+)?$/i);
+        const positionNote = note.match(/^цена\s+позиции\s*:\s*(\d+(?:[.,]\d{1,2})?)\s*₽(?:\s*[-–—]\s*.+)?$/i);
+        if ((rateNote || positionNote) && weight > 0) {
+          const amount = Number((rateNote || positionNote)[1].replace(',', '.'));
+          sellPrice = pyRound(amount * 100 * (rateNote ? (rateNote[2].startsWith('100') ? 10 : 1) : 1 / weight));
+          if (!Number.isSafeInteger(sellPrice) || sellPrice <= 0) {
+            missingSaleItems.push('некорректная цена «' + note + '»');
+            continue;
+          }
+          alreadyDiscounted = sellPrice !== extractTextPrice(content) || alreadyDiscounted;
+          reportPriceMismatch(productData.name, sellPrice, productData.price, stats);
+          log('  [УТОЧНЕНИЕ ЦЕНЫ] ' + productData.name + ' — ' + note + '. Сумма ' + (weight * sellPrice / 100).toFixed(2) + ' ₽.');
+          lineIndex = noteIndex;
+        } else if (itemDiscountMatch) {
           const finalTotalRub = parseFloat(itemDiscountMatch[1].replace(',', '.'));
           sellPrice = pyRound((finalTotalRub / (weight || 1)) * 100);
           reportPriceMismatch(productData.name, sellPrice, productData.price, stats);
