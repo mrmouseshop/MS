@@ -784,7 +784,7 @@ function pyRound(x, ndigits) {
 
 // Версия программы — печатается в начале каждого прогона, чтобы по журналу было видно,
 // какая версия файла реально работала (если вкладка не обновлена или файл откатился).
-const APP_VERSION = '21.12.2026-3 (Rodriguez по штукам и возврат за невложенный товар)';
+const APP_VERSION = '22.12.2026-1 (надбавка за оплату по РС и округление оплаты)';
 
 let PRODUCTS_CACHE = {};
 let ARTICLE_CACHE = {}; // товары по артикулу (для маркетплейс-заказов вроде ОЗОН, где ищем не по названию)
@@ -1286,7 +1286,18 @@ function parsePerItemDiscountLine(line) {
   return m ? parseFloat(m[1].replace(',', '.')) : null;
 }
 
+// Положительный купон за оплату по РС уже включён в итог, но не в стоимость товаров.
+function splitAccountFee(blockText) {
+  let feeRub = 0;
+  const discountText = blockText.replace(/^[ \t]*купон\s*:[ \t]*\+[ \t]*(\d+(?:[.,]\d+)?)[ \t]*₽[ \t]*\([^\r\n)]*за оплату (?:по|на) р\/?с\)[ \t]*$/gim, (_, amount) => {
+    feeRub += Number(amount.replace(',', '.'));
+    return '';
+  });
+  return {feeRub, discountText};
+}
+
 function detectDiscountPercent(blockText) {
+  blockText = splitAccountFee(blockText).discountText;
   // Строка описания ТОВАРА иногда содержит СВОЙ собственный процент скидки, привязанный
   // именно к этой позиции — например "(4.14) * 295₽/100гр = 12213 ₽ [одним куском] - 15%
   // = 10381" (компенсация за то, что кусок продан целиком, а не строго по заказанному
@@ -1336,6 +1347,7 @@ function detectDiscountPercent(blockText) {
 // есть что-то ещё (как в "-35р это был вычет прошлой переплаты"), это уже не сюда,
 // такое не трогаем (слишком легко перепутать с чем-то другим).
 function detectFlatDiscountRub(blockText) {
+  blockText = splitAccountFee(blockText).discountText;
   const lines = blockText.split('\n');
   let totalRub = 0;
   let found = false;
@@ -1369,6 +1381,7 @@ function detectFlatDiscountRub(blockText) {
 // эквивалентный процент у каждого товара свой (зависит от его собственной цены), поэтому
 // применяется индивидуально в месте вызова, а не одним числом на все позиции разом.
 function detectFlatDiscountPerUnitRub(blockText) {
+  blockText = splitAccountFee(blockText).discountText;
   const m = blockText.match(/скидка\D{0,10}(\d+(?:[.,]\d+)?)\s*(?:р|руб|₽)\.?\s*\/\s*шт/i);
   if (m) return parseFloat(m[1].replace(',', '.'));
   return null;
@@ -1981,8 +1994,19 @@ function extractReportTotalKopecks(blockText) {
   let dm;
   while ((dm = doplataRegex.exec(blockText)) !== null) doplataRub += parseFloat(dm[1].replace(',', '.'));
 
+  const {feeRub} = splitAccountFee(blockText);
+  // Две суммы в одной строке. Проверяем первую по подытогу с доставкой.
+  const pair = blockText.match(/^[ \t]*итого:[ \t]*(\d+)[ \t]*₽[ \t]+(\d+)[ \t]*₽?[ \t]*$/im);
+  const subtotal = blockText.match(/^[ \t]*подытог:[ \t]*(\d+)[ \t]*₽?[ \t]*$/im);
+  if (pair && subtotal && itogoRub === +pair[2] && +pair[1] === +subtotal[1] + deliveryRub &&
+      +pair[2] > 0 && +pair[2] % 50 === 0 && +pair[1] > itogoRub && +pair[1] - itogoRub < 100) {
+    log('  [ОКРУГЛЕНИЕ ОПЛАТЫ] Итого ' + pair[1] + ' ₽, получено ' + pair[2] +
+        ' ₽. Разница ' + (+pair[1] - itogoRub) + ' ₽ не меняет цены товаров.');
+    itogoRub = +pair[1];
+  }
+  if (feeRub) log('  [НАДБАВКА] Из суммы за товары исключено ' + feeRub + ' ₽ за оплату по РС.');
   LAST_REPORT_ITOGO_RUB = itogoRub;
-  const goodsRub = itogoRub - deliveryRub - junkRub - doplataRub;
+  const goodsRub = itogoRub - deliveryRub - junkRub - doplataRub - feeRub;
   return pyRound(goodsRub * 100);
 }
 
@@ -2907,7 +2931,7 @@ async function processReport(reportTextRaw) {
     for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
       const line = lines[lineIndex];
       const lineLower = line.toLowerCase();
-      if (/^подытг\s*:\s*\d+(?:[.,]\d+)?\s*₽?$/i.test(line)) continue;
+      if (/^(?:подытг|подыог|подытог)\s*:\s*\d+(?:[.,]\d+)?\s*₽?$/i.test(line)) continue;
       if (/•\s*этаж\s*[-−]?\s*\d+\s*$/i.test(line) && !/^\d+[.)]\s/.test(line)) continue;
       if (/^оплачено\s*:.*\(\s*долг\s+\d/i.test(line)) {
         debtNote = line;
