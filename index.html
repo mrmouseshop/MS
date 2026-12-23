@@ -784,7 +784,7 @@ function pyRound(x, ndigits) {
 
 // Версия программы — печатается в начале каждого прогона, чтобы по журналу было видно,
 // какая версия файла реально работала (если вкладка не обновлена или файл откатился).
-const APP_VERSION = '23.12.2026-2 (версия в журнале до запуска отчёта)';
+const APP_VERSION = '23.12.2026-3 (проверка фиксированного промокода и двух чеков)';
 
 let PRODUCTS_CACHE = {};
 let ARTICLE_CACHE = {}; // товары по артикулу (для маркетплейс-заказов вроде ОЗОН, где ищем не по названию)
@@ -1345,6 +1345,11 @@ function detectDiscountPercent(blockText) {
 // Ловим ТОЛЬКО строку, целиком состоящую из "-<число>[р|руб|₽]" — если после числа
 // есть что-то ещё (как в "-35р это был вычет прошлой переплаты"), это уже не сюда,
 // такое не трогаем (слишком легко перепутать с чем-то другим).
+function normalizePromoLine(raw) {
+  return raw.normalize('NFKC').replace(/[\u200B-\u200F\u2060\uFEFF\u00AD]/g, '')
+    .replace(/[‐‑‒–—−]/g, '-').replace(/\s+/g, ' ').trim();
+}
+
 function detectFlatDiscountRub(blockText) {
   blockText = splitAccountFee(blockText).discountText;
   const lines = blockText.split('\n');
@@ -1354,7 +1359,7 @@ function detectFlatDiscountRub(blockText) {
     const line = raw.trim();
     // У процентных промокодов сумма после "=" уже учтена процентом.
     const m = line.match(/^-\s*(\d+(?:[.,]\d+)?)\s*(?:р\.?|руб\.?|₽)?\s*$/i)
-      || line.match(/^промокод\s*:\s*за акционную позицию в заказе\s*=\s*[-−–—]\s*(\d+(?:[.,]\d+)?)\s*(?:₽|руб\.?|р\.?)$/i);
+      || normalizePromoLine(line).match(/^промо[ -]?код\s*:?\s*(?:за акционную позицию в заказе\s*)?=?\s*-\s*(\d+(?:[.,]\d+)?)\s*(?:₽|руб\.?|р\.?)$/i);
     if (m) {
       totalRub += parseFloat(m[1].replace(',', '.'));
       found = true;
@@ -3432,6 +3437,28 @@ async function processReport(reportTextRaw) {
         // выручка в МоемСкладе тоже уменьшается на эту сумму, а не только сверка совпадает
         // "на бумаге".
         const flatDiscountRub = detectFlatDiscountRub(block);
+        const promoLines = block.split('\n').map(normalizePromoLine).filter(s => /^промо[ -]?код/i.test(s));
+        if (promoLines.length) {
+          log('  [ПРОМОКОД] [' + header + '] ' + promoLines.join(' | ') +
+            (flatDiscountRub ? ' — скидка ' + flatDiscountRub + ' ₽' : ' — фиксированная скидка не распознана.'));
+        }
+        const checks = block.match(/^[ \t]*итого\s*:\s*(\d+)\s*₽\s*\(\s*(\d+)\s*\+\s*(\d+)\s+два чека\s*\)/im);
+        if (checks) {
+          const sum = Number(checks[2]) + Number(checks[3]);
+          const subtotal = block.match(/^[ \t]*подытог\s*:\s*(\d+)\s*₽/im);
+          const mismatch = sum !== Number(checks[1]) ||
+            (subtotal && Number(subtotal[1]) > sum && !/доставк/i.test(block) &&
+              Math.abs(Number(subtotal[1]) - sum - (flatDiscountRub || 0)) > 0.5);
+          log('  [ДВА ЧЕКА] [' + header + '] ' + checks[2] + ' + ' + checks[3] + ' = ' + sum + ' ₽.');
+          if (mismatch) {
+            const reason = 'Проверьте итог и промокод. Сумма двух чеков ' + sum +
+              ' ₽, итог ' + checks[1] + ' ₽' + (subtotal ? ', подытог ' + subtotal[1] + ' ₽' : '') +
+              '. Отгрузка и платёж не созданы.';
+            log('  [РУЧНАЯ ОБРАБОТКА] [' + header + '] ' + reason);
+            stats.skippedEmptyOrders.push({header, reason});
+            continue;
+          }
+        }
         if (flatDiscountRub) {
           // Процент считаем ТОЛЬКО от суммы позиций, к которым скидка реально применится
           // (без [SALE]/исключений) — иначе при наличии в заказе исключённого товара
