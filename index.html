@@ -402,7 +402,7 @@ let logLines = 0;
 function log(msg) {
   console.log(msg);
   logLines++;
-  logCountEl.textContent = logLines + ' строк';
+  logCountEl.textContent = logLines === 1 ? '1 строка' : logLines + ' строк';
 
   let cls = 'l-info';
   if (msg.trimStart().startsWith('[РУЧНАЯ ОБРАБОТКА]')) cls = 'l-error';
@@ -454,7 +454,7 @@ function logLink(msg, url) {
 function clearLog() {
   logEl.innerHTML = '';
   logLines = 0;
-  logCountEl.textContent = 'пусто';
+  log(`Версия программы: ${APP_VERSION}`);
 }
 
 /* ===================== ОЗОН: ЗАКАЗЫ "ОЖИДАЕТ СБОРКИ/ОТГРУЗКИ" (ручной контроль) ===================== */
@@ -784,7 +784,7 @@ function pyRound(x, ndigits) {
 
 // Версия программы — печатается в начале каждого прогона, чтобы по журналу было видно,
 // какая версия файла реально работала (если вкладка не обновлена или файл откатился).
-const APP_VERSION = '22.12.2026-1 (надбавка за оплату по РС и округление оплаты)';
+const APP_VERSION = '23.12.2026-2 (версия в журнале до запуска отчёта)';
 
 let PRODUCTS_CACHE = {};
 let ARTICLE_CACHE = {}; // товары по артикулу (для маркетплейс-заказов вроде ОЗОН, где ищем не по названию)
@@ -797,7 +797,6 @@ function salePriceIndex(prices) {
 }
 
 async function loadProducts() {
-  log(`Версия программы: ${APP_VERSION}`);
   log('Загружаю базу товаров из МоегоСклада...');
   indexProducts(await loadMoySkladProducts());
 }
@@ -1353,7 +1352,9 @@ function detectFlatDiscountRub(blockText) {
   let found = false;
   for (const raw of lines) {
     const line = raw.trim();
-    const m = line.match(/^-\s*(\d+(?:[.,]\d+)?)\s*(?:р\.?|руб\.?|₽)?\s*$/i);
+    // У процентных промокодов сумма после "=" уже учтена процентом.
+    const m = line.match(/^-\s*(\d+(?:[.,]\d+)?)\s*(?:р\.?|руб\.?|₽)?\s*$/i)
+      || line.match(/^промокод\s*:\s*за акционную позицию в заказе\s*=\s*[-−–—]\s*(\d+(?:[.,]\d+)?)\s*(?:₽|руб\.?|р\.?)$/i);
     if (m) {
       totalRub += parseFloat(m[1].replace(',', '.'));
       found = true;
@@ -1998,10 +1999,12 @@ function extractReportTotalKopecks(blockText) {
   // Две суммы в одной строке. Проверяем первую по подытогу с доставкой.
   const pair = blockText.match(/^[ \t]*итого:[ \t]*(\d+)[ \t]*₽[ \t]+(\d+)[ \t]*₽?[ \t]*$/im);
   const subtotal = blockText.match(/^[ \t]*подытог:[ \t]*(\d+)[ \t]*₽?[ \t]*$/im);
-  if (pair && subtotal && itogoRub === +pair[2] && +pair[1] === +subtotal[1] + deliveryRub &&
-      +pair[2] > 0 && +pair[2] % 50 === 0 && +pair[1] > itogoRub && +pair[1] - itogoRub < 100) {
+  const promoTotals = [...blockText.matchAll(/^[ \t]*промокод:[^=\r\n]*=\s*[-−–—]\s*(\d+)\s*₽[ \t]*$/gim)];
+  const promoRub = promoTotals.reduce((s,m) => s + Number(m[1]), 0);
+  if (pair && subtotal && itogoRub === +pair[2] && +pair[1] === +subtotal[1] - promoRub + deliveryRub &&
+      +pair[2] > 0 && +pair[2] % 50 === 0 && +pair[1] !== itogoRub && Math.abs(+pair[1] - itogoRub) < 100) {
     log('  [ОКРУГЛЕНИЕ ОПЛАТЫ] Итого ' + pair[1] + ' ₽, получено ' + pair[2] +
-        ' ₽. Разница ' + (+pair[1] - itogoRub) + ' ₽ не меняет цены товаров.');
+        ' ₽. Разница ' + Math.abs(+pair[1] - itogoRub) + ' ₽ не меняет цены товаров.');
     itogoRub = +pair[1];
   }
   if (feeRub) log('  [НАДБАВКА] Из суммы за товары исключено ' + feeRub + ' ₽ за оплату по РС.');
@@ -3481,6 +3484,13 @@ async function processReport(reportTextRaw) {
     } else if (!itemsSell.length && itemsLoss.some(item => item._fullyDiscounted)) {
       log(`  [СКИДКА ДО НУЛЯ] В заказе [${header}] (${name}) остались только позиции к списанию.`);
     } else if (!itemsSell.length) {
+      const deliveryOnly = block.match(/^[ \t]*доставка\s*:\s*(\d+)[ \t]*₽?[ \t]*\r?\n[ \t]*итого\s*:?\s*\1[ \t]*₽?[ \t]*$/im);
+      if (deliveryOnly && !itemsLoss.length && !/^\s*\d+[).]\s+.*₽/m.test(block)) {
+        const reason = 'Отдельная доставка ' + deliveryOnly[1] + ' ₽ без товаров. Проверить оплату вручную.';
+        log('  [РУЧНАЯ ОБРАБОТКА] [' + header + '] ' + reason + ' Отгрузка и платёж не созданы.');
+        stats.skippedEmptyOrders.push({header, reason});
+        continue;
+      }
       log(`  [ПРОПУСК] В заказе [${header}] (${name}) не найдено товаров. Отгрузка не создана.`);
       // "Недозаказ" — часто это не брошенный заказ, а ДОПЛАТА/коррекция по старому заказу
       // (например "0.1 ДОПЛАТА / Заказ №4 от 17.10 / 1) Парм 60 мес - 0.016 / Итого: 100" —
@@ -4912,6 +4922,7 @@ processBtn.addEventListener('click', async () => {
   }
 });
 
+clearLog();
 loadConfig();
 renderPendingOzonOrders();
 renderCancelledOzon();
