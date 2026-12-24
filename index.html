@@ -784,7 +784,7 @@ function pyRound(x, ndigits) {
 
 // Версия программы — печатается в начале каждого прогона, чтобы по журналу было видно,
 // какая версия файла реально работала (если вкладка не обновлена или файл откатился).
-const APP_VERSION = '23.12.2026-3 (проверка фиксированного промокода и двух чеков)';
+const APP_VERSION = '24.12.2026-1 (проверка комплектации и списаний подарков)';
 
 let PRODUCTS_CACHE = {};
 let ARTICLE_CACHE = {}; // товары по артикулу (для маркетплейс-заказов вроде ОЗОН, где ищем не по названию)
@@ -1071,6 +1071,29 @@ function findProductMeta(pRaw, weight, catalog = PRODUCTS_CACHE) {
   // товара, отличающиеся только наличием слова "нога" в названии), поэтому это безопасно
   // не только для хамона.
   query = query.replace(/(?<![а-яёa-z])нога(?![а-яёa-z])/gi, ' ').replace(/\s+/g, ' ').trim();
+
+  // В этих названиях различаются состав набора, размер краба и вид сыра.
+  // Не передаём их нечёткому поиску, если требуемой карточки нет.
+  const variantKey = s => joinSizeUnits(stripReportSaleNotes(s).toLowerCase())
+    .replace(/\(не режем\)/g, ' ')
+    .replace(/(\d)гр(?![а-яё])/g, '$1г').replace(/\s+/g,' ').trim();
+  const key = variantKey(query);
+  const grana = 'грана падано dop 1кг (заводская упаковка)';
+  const fuet = 'набор фуэтов elpozo original и trufa с доской и ножом 320г';
+  const crab = 'кулак камчатского краба в/м 900г';
+  // Соответствие размера S подтверждено для отгрузок, не для обновления цен.
+  const useCrabS = key === crab && catalog === PRODUCTS_CACHE && weight != null;
+  if (key === grana || key === fuet || useCrabS) {
+    const matches = Object.keys(catalog).filter(name => {
+      const candidate = variantKey(name);
+      if (key === grana) return candidate === grana && catalog[name].unit === 'кг';
+      if (useCrabS) return candidate === 'кулак камчатского краба (размер s) в/м 900г';
+      return candidate === key && !['кг','г'].includes(catalog[name].unit);
+    });
+    if (matches.length !== 1) return null;
+    const name = matches[0];
+    return { ...catalog[name], name, viaManualMap: true };
+  }
 
   // Selection Origen 150 г имеет собственную карточку 00434. Подмена ассорти исказит остатки.
   const selectionOrigen = /^фуагра\s+selection\s+origen\s+francia\s+igp\s+150\s*(?:гр?|g)\.?$/i;
@@ -3508,6 +3531,8 @@ async function processReport(reportTextRaw) {
       const reason = `не удалось собрать все позиции: ${missingSaleItems.join(', ')}`;
       log(`  [ПРОПУСК] Заказ [${header}] (${name}): ${reason}. Отгрузка и платёж не созданы.`);
       stats.skippedEmptyOrders.push({ header, reason });
+      if (itemsLoss.length) log('  [ПРОПУСК] Списание подарков отложено до комплектации заказа [' + header + '].');
+      continue;
     } else if (!itemsSell.length && itemsLoss.some(item => item._fullyDiscounted)) {
       log(`  [СКИДКА ДО НУЛЯ] В заказе [${header}] (${name}) остались только позиции к списанию.`);
     } else if (!itemsSell.length) {
