@@ -784,7 +784,7 @@ function pyRound(x, ndigits) {
 
 // Версия программы — печатается в начале каждого прогона, чтобы по журналу было видно,
 // какая версия файла реально работала (если вкладка не обновлена или файл откатился).
-const APP_VERSION = '24.12.2026-1 (проверка комплектации и списаний подарков)';
+const APP_VERSION = '25.12.2026-1 (доплата за доставку и сверка возвратов)';
 
 let PRODUCTS_CACHE = {};
 let ARTICLE_CACHE = {}; // товары по артикулу (для маркетплейс-заказов вроде ОЗОН, где ищем не по названию)
@@ -1777,7 +1777,30 @@ let LAST_REPORT_ITOGO_RUB = null;
 // Контрагент найден по имени, а телефон в отчёте другой — копится за прогон для сводки.
 let CP_PHONE_CONFLICTS = [];
 
+// Сверяем явно указанный остаток. Возврат за аккумуляторы уже вычитается
+// как нетоварная строка, поэтому для него сохраняем исходный итог.
+function returnedAmount(line, block) {
+  const over = line.match(/^итого:\s*(\d+)\s*₽\s*\((\d+)\)\s*(\d+)\s+\S+\s+вернул[а]?\s+переплату\s*$/i);
+  const cold = line.match(/^итого:\s*(\d+)\s*₽\s*\((\d+)\)\s*\S+\s+вернул[а]?\s+(\d+)\s*р?\s+за аккум\s*$/i);
+  const m = over || cold;
+  if (!m || +m[1] !== +m[2] + +m[3] || +m[2] <= 0 || +m[3] <= 0) return null;
+  if (cold) {
+    const extras = [...block.matchAll(/^\s*\d+\)\s*аккумулятор холода[^\n]*?=\s*(\d+)\s*₽/gim)];
+    if (extras.length !== 1 || +extras[0][1] !== +m[3]) return null;
+  }
+  return {basis: Number(cold ? m[1] : m[2]), amount: Number(m[3])};
+}
+
 function extractReportTotalKopecks(blockText) {
+  blockText = blockText.replace(/^[ \t]*итого:[^\r\n]*/gim, raw => {
+    const line = raw.trim();
+    const refund = returnedAmount(line, blockText);
+    if (refund) return 'Итого: ' + refund.basis + ' ₽';
+    const extra = line.match(/^итого:\s*(\d+)\s*₽\s*\+\s*(\d+)\s*₽?\s*доплата за яндекс$/i);
+    if (!extra) return raw;
+    log('  [ДОСТАВКА] Доплата за Яндекс ' + extra[2] + ' ₽ исключена из товарного платежа.');
+    return 'Итого: ' + extra[1] + ' ₽';
+  });
   // Явный общий итог одного блока применяется ко всем подзаказам.
   // ВАЖНО: без проверки границы слова "итого" может случайно найтись ВНУТРИ другого
   // слова — например, в адресе "Магнитогорская улица 3" буквы "нитог" внутри слова
@@ -2785,7 +2808,8 @@ async function processReport(reportTextRaw) {
   ));
   // Вариант «Итого / Оплачено» только перед списком курьера, не внутри заказа с долгом.
   const paidFooter = reportText.match(/^[ \t]*итого\s*:\s*\d+(?:[.,]\d+)?\s*\n\s*оплачено\s*:\s*\d+(?:[.,]\d+)?[\s_—-]+(?=доставки\s+максим|максим\s+доставки)/im);
-  const ordersSectionText = reportText.slice(0, Math.min(trailerMatch?.index ?? reportText.length, paidFooter?.index ?? reportText.length));
+  const annotatedFooter = reportText.match(/^[ \t]*итого\s*:\s*\d+[^\r\n]*\r?\n\s*выручка\s*:\s*\d+[^\r\n]*[\s_—-]+(?=доставки\s+максим|максим\s+доставки)/im);
+  const ordersSectionText = reportText.slice(0, Math.min(trailerMatch?.index ?? reportText.length, paidFooter?.index ?? reportText.length, annotatedFooter?.index ?? reportText.length));
 
   // Заказы с маркетплейсов (ОЗОН и т.п.) оформлены заголовком вида "1.1 ОЗОН" —
   // добавляем как отдельную альтернативу заголовка, наравне с "N. ОПЛАЧЕН".
@@ -2819,6 +2843,12 @@ async function processReport(reportTextRaw) {
 
     const total = lines.find(line => /^итого(?=\s|:|$)/i.test(line));
     const supplementalEntry = /^0\.\d+$/.test(header);
+    const returned = returnedAmount(total || '', block);
+    if (returned) {
+      const description = 'Возврат ' + returned.amount + ' ₽ проверить вручную. Отдельный документ возврата не создаётся.';
+      refundNotes.push({header, description, total});
+      log('  [РУЧНАЯ ОБРАБОТКА] [' + header + '] ' + description);
+    }
     const omittedLines = lines.filter(line => /^\d+[.)]\s*.+\(\s*не\s+(?:положили|доложили)\s*\/\s*возврат\s*\)$/i.test(line));
     let netKop = null;
     if (omittedLines.length === 1 && !supplementalEntry) {
@@ -2856,7 +2886,9 @@ async function processReport(reportTextRaw) {
     const paidDelivery = /^оплачен[ао]?\s+за\s+доставку(?:\s|$)/i.test(lines[0]) &&
       /в\s+выручку\s+не\s+ид[её]т/i.test(total || '') &&
       lines.slice(1).every(l => l === total || /заказ\s*№?\s*\d+\s+от\s+\d+\.\d+/i.test(l) || /^[_—-]+$/.test(l));
-    if (supplementalEntry && (deliveryNote || deliveryReimbursement || deliveryCorrection || paidDelivery)) {
+    const deliveryExtra = /^доплата\s+сбп$/i.test(lines[0]) &&
+      lines.some(l => /^доставка\s*\+\s*\d+/i.test(l)) && !lines.some(l => /^\d+[.)]\s*\S/.test(l));
+    if (supplementalEntry && (deliveryNote || deliveryReimbursement || deliveryCorrection || paidDelivery || deliveryExtra)) {
       deliveryNotes.push({ header, description: lines[0], total });
       log(`  [ДОСТАВКА] [${header}] ${lines[0]}${total ? ` (${total})` : ''}.`);
       continue;
@@ -3367,6 +3399,12 @@ async function processReport(reportTextRaw) {
           }
         }
         log(`  [${nameExactMatch ? 'OK' : 'ПРОВЕРЬТЕ НАЗВАНИЕ'}] Товар '${pRaw}' найден как '${productData.name}' (Кол-во: ${weight}, Цена: ${(sellPrice / 100).toFixed(2)} ₽)${alreadyDiscounted ? ' [уже со скидкой — не участвует в автоскидке заказа]' : ''}`);
+        // Подтверждённая цена карточки из уточнения №18. Цены продаж в самих заказах сохраняются.
+        if (reportDate === '2026-12-24' && /^saint agur$/i.test(productData.name)) {
+          const card = PRODUCTS_CACHE[productData.name];
+          catalogPriceCandidate = nameExactMatch && reportUnit === 'кг' && card?.unit === 'кг' &&
+            (card.sale_price ?? card.price) === 0 && sellPrice === 380000 ? sellPrice : null;
+        }
         const newItem = { quantity: weight, assortment: { meta: productData.meta }, price: sellPrice, _name: productData.name, _catalog_price: productData.price, _buy_price: productData.buy_price, _alreadyDiscounted: alreadyDiscounted, _catalogPriceCandidate: catalogPriceCandidate };
         itemsSell.push(newItem);
         lastLineSellItems.push(newItem);
