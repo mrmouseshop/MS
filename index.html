@@ -784,7 +784,7 @@ function pyRound(x, ndigits) {
 
 // Версия программы — печатается в начале каждого прогона, чтобы по журналу было видно,
 // какая версия файла реально работала (если вкладка не обновлена или файл откатился).
-const APP_VERSION = '25.12.2026-1 (доплата за доставку и сверка возвратов)';
+const APP_VERSION = '25.12.2026-2 (имя клиента по телефону и адресу доставки)';
 
 let PRODUCTS_CACHE = {};
 let ARTICLE_CACHE = {}; // товары по артикулу (для маркетплейс-заказов вроде ОЗОН, где ищем не по названию)
@@ -2952,7 +2952,7 @@ async function processReport(reportTextRaw) {
       const tagPart = name.replace(/[+\d\s()\-]/g, ' ').replace(/\s+/g, ' ').trim();
       const digits = name.replace(/\D/g, '');
       if (digits.length >= 10 && digits.length <= 12 && !/[a-zа-яё]{3,}/i.test(tagPart.replace(/^(тг|tg|ави|avi|max|мах|макс|вотс|воц|вц|wa|вк|vk|инст|inst)$/i, ''))) {
-        const ADDRESS_WORD = /(?:^|\s)(?:ул|улица|пр|проспект|аллея|переулок|пер|шоссе|бульвар|буль|наб|набережная|проезд|площадь|г|город|дом|д|кв|корпус|подъезд|под|этаж|домофон|мкр|район|обл|область|край)\.?(?=\s|$|,)/i;
+        const ADDRESS_WORD = /(?:^|\s)(?:здание|здания|офис|офиса|бизнес-центр|бц|тц|склад|магазин|ул|улица|пр|проспект|аллея|переулок|пер|шоссе|бульвар|буль|наб|набережная|проезд|площадь|г|город|дом|д|кв|корпус|подъезд|под|этаж|домофон|мкр|район|обл|область|край)\.?(?=\s|$|,)/i;
         let fio = null;
         for (let i = nameIdx + 1; i < lines.length; i++) {
           const l = lines[i].trim();
@@ -2963,6 +2963,24 @@ async function processReport(reportTextRaw) {
           const newName = tagPart ? `${fio} ${tagPart}` : fio;
           log(`  [ПРЕДУПРЕЖДЕНИЕ] В заказе [${header}] вместо имени клиента записан телефон — контрагент будет назван по ФИО из заказа: '${newName}'.`);
           name = newName;
+        } else {
+          // Телефон без имени. Используем только однозначную подпись из списка курьера
+          // с тем же номером и той же строкой адреса с номером дома.
+          const address = lines[nameIdx + 1] || '';
+          const names = new Set();
+          const footer = reportText.slice(ordersSectionText.length);
+          if (ADDRESS_WORD.test(address) && /\d/.test(address) && /(?:максим\s+доставки|доставки\s+максим)/i.test(footer)) {
+            for (const entry of footer.split(/^\s*\d+\.\s*(?:не\s+)?оплачен[^\n]*\n/im).slice(1)) {
+              const [label, phoneLine, place] = entry.trim().split('\n').map(l => l.trim());
+              if (place === address && phoneLine?.replace(/\D/g, '') === digits &&
+                  /^[a-zа-яё][a-zа-яё -]*\s+(?:тг|tg|ави|avi|max|мах|макс|вотс|воц|вц|wa|вк|vk|инст|inst)$/i.test(label) &&
+                  !ADDRESS_WORD.test(label)) names.add(label);
+            }
+          }
+          if (names.size === 1) {
+            name = [...names][0];
+            log('  [Контрагент] [' + header + '] Телефон и адрес совпали со списком курьера. Имя из списка — ' + name);
+          }
         }
       }
     }
